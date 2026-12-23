@@ -4,7 +4,7 @@ Step 1: Parse DOCX files, transliterate Hinglish -> Devanagari for TTS,
 generate dual-voice Edge TTS audio, measure exact durations with ffprobe,
 and build a dynamic Hinglish .ass subtitle file.
 
-No paid APIs and no API keys are used.
+Podcast mode: 1 non-empty paragraph = 1 speaker turn (no strict '?' required).
 """
 
 from __future__ import annotations
@@ -36,8 +36,6 @@ TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.docx"
 ROHAN_AVATAR = "input/rohan_avatar.png"
 TARUN_AVATAR = "input/tarun_avatar.png"
 
-# Both speakers use the same free Hindi male neural voice, but with
-# different persona tuning.
 VOICE = "hi-IN-MadhurNeural"
 VOICES = {
     "Rohan": {
@@ -79,39 +77,35 @@ def read_non_empty_paragraphs(docx_path: Path) -> list[str]:
     return paragraphs
 
 
-def parse_rohan_questions() -> list[str]:
+def parse_tarun_answers() -> list[str]:
+    """Each non-empty paragraph is one complete Tarun answer."""
+    return read_non_empty_paragraphs(TARUN_DOCX)
+
+
+def parse_rohan_turns(expected_count: int) -> list[str]:
     """
-    Join all Rohan paragraphs and split strictly at '?'.
-    The '?' is re-attached to each question.
+    Podcast mode:
+    1 non-empty paragraph = 1 Rohan turn (question OR statement).
+    Paragraphs are already separated by Enter in the DOCX.
     """
     paragraphs = read_non_empty_paragraphs(ROHAN_DOCX)
+
+    if len(paragraphs) == expected_count:
+        return paragraphs
+
+    # Fallback: if Rohan DOCX has everything in one big paragraph,
+    # split by '?' while keeping any trailing statement as a turn.
     text = re.sub(r"\s+", " ", " ".join(paragraphs)).strip()
+    parts = [p.strip() for p in re.split(r"(?<=\?)", text) if p.strip()]
 
-    if not text:
-        raise ValueError("Rohan speech document is empty.")
+    if len(parts) == expected_count:
+        return parts
 
-    raw_questions = re.split(r"(?<=\?)", text)
-    questions = [part.strip() for part in raw_questions if part.strip()]
-
-    if not questions:
-        raise ValueError("No questions found in Rohan speech document.")
-
-    for question in questions:
-        if not question.endswith("?"):
-            raise ValueError(
-                "Rohan's speech must be split strictly by '?'. "
-                f"Found a segment without a trailing '?': {question!r}"
-            )
-
-    return questions
-
-
-def parse_tarun_answers() -> list[str]:
-    """
-    Each non-empty paragraph is one complete Tarun answer.
-    Multi-sentence paragraphs are intentionally kept as one answer block.
-    """
-    return read_non_empty_paragraphs(TARUN_DOCX)
+    raise ValueError(
+        f"Turn count mismatch: Rohan DOCX me {len(paragraphs)} paragraph(s) "
+        f"hain, lekin Tarun DOCX me {expected_count} paragraph(s) hain. "
+        "Dono DOCX me har turn ko alag paragraph (Enter) me rakho aur ginti barabar karo."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -119,10 +113,7 @@ def parse_tarun_answers() -> list[str]:
 # ---------------------------------------------------------------------------
 
 def to_devanagari(text: str) -> str:
-    """
-    Transliterate Latin/Hinglish to Devanagari only for TTS pronunciation.
-    The original Hinglish text is preserved for captions and metadata.
-    """
+    """Transliterate Latin/Hinglish to Devanagari only for TTS pronunciation."""
     try:
         return transliterate(text, sanscript.ITRANS, sanscript.DEVANAGARI)
     except Exception as exc:
@@ -193,11 +184,7 @@ def probe_duration(media_path: Path) -> float:
         str(media_path),
     ]
 
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-    )
+    result = subprocess.run(command, capture_output=True, text=True)
 
     if result.returncode != 0:
         raise RuntimeError(
@@ -210,8 +197,7 @@ def probe_duration(media_path: Path) -> float:
         duration = float(result.stdout.strip())
     except ValueError as exc:
         raise RuntimeError(
-            f"Could not parse ffprobe duration for {media_path}: "
-            f"{result.stdout!r}"
+            f"Could not parse ffprobe duration for {media_path}: {result.stdout!r}"
         ) from exc
 
     if duration <= 0:
@@ -334,17 +320,15 @@ def build_timeline(
 ) -> tuple[list[dict[str, Any]], float]:
     if len(questions) != len(answers):
         raise ValueError(
-            "Rohan question count and Tarun answer count must match. "
-            f"Found {len(questions)} questions and {len(answers)} answers."
+            f"Turn count mismatch: Rohan ke {len(questions)} turn(s) aur "
+            f"Tarun ke {len(answers)} turn(s) hain. Dono barabar hone chahiye."
         )
 
     segments: list[dict[str, Any]] = []
     cursor = 0.0
 
-    for turn_id, (question, answer) in enumerate(
-        zip(questions, answers),
-        start=1,
-    ):
+    for turn_id, (question, answer) in enumerate(zip(questions, answers), start=1):
+        # Rohan turn (question or statement)
         question_segment = make_speech_segment(
             index=len(segments),
             turn_id=turn_id,
@@ -356,7 +340,7 @@ def build_timeline(
         segments.append(question_segment)
         cursor = question_segment["end"]
 
-        # Mandatory 0.5-second pause after Rohan's question.
+        # Mandatory 0.5-second pause after Rohan turn
         pause_segment = make_pause_segment(
             index=len(segments),
             turn_id=turn_id,
@@ -366,6 +350,7 @@ def build_timeline(
         segments.append(pause_segment)
         cursor = pause_segment["end"]
 
+        # Tarun turn (complete multi-sentence answer)
         answer_segment = make_speech_segment(
             index=len(segments),
             turn_id=turn_id,
@@ -377,7 +362,7 @@ def build_timeline(
         segments.append(answer_segment)
         cursor = answer_segment["end"]
 
-        # Pause between Tarun's answer and the next Rohan question.
+        # Pause before next Rohan turn
         if turn_id < len(questions):
             pause_segment = make_pause_segment(
                 index=len(segments),
@@ -396,10 +381,6 @@ def build_timeline(
 # ---------------------------------------------------------------------------
 
 def chunk_words(text: str, max_words: int = 5) -> list[str]:
-    """
-    Create short caption chunks. Prefer 5 words; if the final chunk is
-    smaller than 4 words, merge it into the previous chunk.
-    """
     words = re.findall(r"\S+", " ".join(text.split()))
     if not words:
         return []
@@ -415,7 +396,6 @@ def chunk_words(text: str, max_words: int = 5) -> list[str]:
 
 
 def ass_escape(text: str) -> str:
-    # Keep words intact; only escape ASS control characters.
     text = text.replace("\\", "\\\\")
     text = text.replace("{", "\\{")
     text = text.replace("}", "\\}")
@@ -469,12 +449,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         segment_duration = float(segment["duration"])
 
         for chunk_index, chunk in enumerate(chunks):
-            start_seconds = segment_start + (
-                segment_duration * chunk_index / chunk_count
-            )
-            end_seconds = segment_start + (
-                segment_duration * (chunk_index + 1) / chunk_count
-            )
+            start_seconds = segment_start + (segment_duration * chunk_index / chunk_count)
+            end_seconds = segment_start + (segment_duration * (chunk_index + 1) / chunk_count)
 
             start_cs = round(start_seconds * 100)
             end_cs = round(end_seconds * 100)
@@ -501,13 +477,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def main() -> None:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("[1/3] Parsing Rohan questions...")
-    questions = parse_rohan_questions()
-    print(f"      Found {len(questions)} question(s).")
-
     print("[1/3] Parsing Tarun answers...")
     answers = parse_tarun_answers()
     print(f"      Found {len(answers)} answer block(s).")
+
+    print("[1/3] Parsing Rohan turns...")
+    questions = parse_rohan_turns(expected_count=len(answers))
+    print(f"      Found {len(questions)} Rohan turn(s).")
 
     segments, total_duration = build_timeline(questions, answers)
 
