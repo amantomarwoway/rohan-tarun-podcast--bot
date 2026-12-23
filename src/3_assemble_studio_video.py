@@ -5,11 +5,7 @@ apply FORWARD (center-anchored, bottom-fixed) zoom on the active speaker,
 dim the inactive speaker, concat all segments, burn .ass captions,
 and validate the final MP4.
 
-Layout:
-- Characters placed directly on studio_bg.jpg (no card frames/nameplates).
-- Character PNGs must have TRANSPARENT backgrounds.
-- Wav2Lip output has black bg (alpha dropped in inference); we restore
-  transparency by alpha-merging the original PNG's alpha channel.
+Avatars come from temp/processed_avatars/ (background-removed by Step 0).
 """
 
 from __future__ import annotations
@@ -38,8 +34,11 @@ OUTPUT_DIR = ROOT / "output"
 FINAL_OUTPUT_PATH = OUTPUT_DIR / "final_podcast.mp4"
 
 STUDIO_BG = INPUT_DIR / "studio_bg.jpg"
-ROHAN_AVATAR = INPUT_DIR / "rohan_avatar.png"
-TARUN_AVATAR = INPUT_DIR / "tarun_avatar.png"
+
+# Use background-removed PNGs produced by Step 0.
+PROCESSED_AVATAR_DIR = TEMP_DIR / "processed_avatars"
+ROHAN_AVATAR = PROCESSED_AVATAR_DIR / "rohan_avatar.png"
+TARUN_AVATAR = PROCESSED_AVATAR_DIR / "tarun_avatar.png"
 
 FPS = 25
 WIDTH = 1920
@@ -475,7 +474,11 @@ def main() -> None:
     required_inputs = [STUDIO_BG, ROHAN_AVATAR, TARUN_AVATAR]
     missing = [str(path) for path in required_inputs if not path.exists()]
     if missing:
-        raise FileNotFoundError("Missing input asset(s):\n- " + "\n- ".join(missing))
+        raise FileNotFoundError(
+            "Missing input asset(s):\n- " + "\n- ".join(missing) +
+            "\n\nHint: 'temp/processed_avatars/*' are created by Step 0 "
+            "(0_remove_background.py). Make sure Step 0 ran before Step 3."
+        )
 
     timeline = json.loads(TIMELINE_PATH.read_text(encoding="utf-8"))
     segments = timeline.get("segments", [])
