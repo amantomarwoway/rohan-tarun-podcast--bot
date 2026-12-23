@@ -1,0 +1,145 @@
+name: Build Rohan Tarun Podcast
+
+on:
+  push:
+    paths:
+      - "input/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-podcast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            fonts-dejavu-core \
+            wget \
+            git \
+            libsndfile1
+
+      - name: Install CPU-only PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            torch==2.3.1 \
+            torchvision==0.18.1 \
+            --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Clone Wav2Lip
+        run: |
+          if [ ! -d Wav2Lip/.git ]; then
+            rm -rf Wav2Lip
+            git clone --depth 1 https://github.com/Rudrabha/Wav2Lip.git Wav2Lip
+          fi
+
+      - name: Cache Wav2Lip weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            Wav2Lip/checkpoints/wav2lip_gan.pth
+            Wav2Lip/face_detection/detection/sfd/s3fd.pth
+          key: wav2lip-gan-s3fd-v1
+
+      - name: Download Wav2Lip weights and patch for modern CPU stack
+        run: |
+          mkdir -p Wav2Lip/checkpoints
+          mkdir -p Wav2Lip/face_detection/detection/sfd
+
+          if [ ! -s Wav2Lip/checkpoints/wav2lip_gan.pth ]; then
+            wget -q --show-progress \
+              -O Wav2Lip/checkpoints/wav2lip_gan.pth \
+              https://github.com/justinjohn0306/Wav2Lip/releases/download/models/wav2lip_gan.pth
+          fi
+
+          if [ ! -s Wav2Lip/face_detection/detection/sfd/s3fd.pth ]; then
+            wget -q --show-progress \
+              -O Wav2Lip/face_detection/detection/sfd/s3fd.pth \
+              https://github.com/justinjohn0306/Wav2Lip/releases/download/models/s3fd.pth
+          fi
+
+          # Modern librosa uses keyword-only arguments for filters.mel.
+          sed -i \
+            's/librosa.filters.mel(hp.sample_rate, hp.n_fft,/librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft,/' \
+            Wav2Lip/audio.py
+
+          # NumPy 1.24+ removed np.float / np.int / np.object aliases.
+          sed -i -E \
+            's/\bnp\.float\b/float/g; s/\bnp\.int\b/int/g; s/\bnp\.object\b/object/g' \
+            $(find Wav2Lip -name '*.py')
+
+          # Force checkpoint loading on CPU.
+          sed -i \
+            "s/torch.load(args.checkpoint_path)/torch.load(args.checkpoint_path, map_location='cpu')/g" \
+            Wav2Lip/inference.py
+
+      - name: Step 1 - Prepare audio, timeline, and Hinglish captions
+        run: python src/1_prepare_audio_and_subs.py
+
+      - name: Step 2 - Generate active-speaker lip-sync clips
+        env:
+          WAV2LIP_DIR: ${{ github.workspace }}/Wav2Lip
+        run: python src/2_generate_lipsync.py
+
+      - name: Step 3 - Assemble studio video and burn captions
+        run: python src/3_assemble_studio_video.py
+
+      - name: Verify final output
+        run: |
+          test -s output/final_podcast.mp4
+          ffprobe \
+            -v error \
+            -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 \
+            output/final_podcast.mp4
+
+      - name: Upload final video as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-podcast
+          path: output/final_podcast.mp4
+          retention-days: 30
+
+      - name: Commit final output only if under GitHub's 100 MB file limit
+        run: |
+          FILE=output/final_podcast.mp4
+          SIZE=$(stat -c%s "$FILE")
+          echo "Final output size: $SIZE bytes"
+
+          if [ "$SIZE" -lt 104857600 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add "$FILE"
+
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: build final podcast video [skip ci]"
+              git push
+            else
+              echo "No output change to commit."
+            fi
+          else
+            echo "Output is >= 100 MB; skipping commit."
+            echo "Download it from the workflow artifact instead."
+          fi
