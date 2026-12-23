@@ -5,6 +5,10 @@ generate dual-voice local Kokoro-82M Hindi TTS audio (text used AS-IS,
 no transliteration), measure exact durations with ffprobe, and build a
 dynamic .ass subtitle file.
 
+PDF extraction uses PyMuPDF (fitz) - it reads Devanagari clusters correctly
+(matra + consonant stored as one unit), unlike pdfplumber which sorts by
+visual x/y coordinates and scrambles matras.
+
 Kokoro-82M (local, CPU, no API keys):
 - Rohan -> hm_omega  (speed 1.08)
 - Tarun -> hm_psi    (speed 0.93)
@@ -66,18 +70,30 @@ def _read_docx_paragraphs(path: Path) -> list[str]:
 
 
 def _read_pdf_paragraphs(path: Path) -> list[str]:
+    """
+    Extract paragraphs from PDF using PyMuPDF (fitz).
+
+    PyMuPDF reads the original cluster text from PDFs (matra + consonant
+    stored as one logical unit), unlike pdfplumber which sorts by visual
+    x/y coordinates and scrambles Devanagari matras.
+
+    Strategy:
+      1. Extract text from every page.
+      2. If the PDF has blank lines between paragraphs (\\n\\n) -> split on that.
+      3. Otherwise -> treat each non-empty line as a paragraph.
+      4. Join wrapped lines inside each paragraph with single spaces.
+    """
     try:
-        import pdfplumber
-    except ImportError as exc:
-        raise RuntimeError(
-            "pdfplumber is required for PDF input. "
-            "Add 'pdfplumber==0.11.4' to requirements.txt."
-        ) from exc
+        import pymupdf  # PyMuPDF >= 1.24
+    except ImportError:
+        import fitz as pymupdf  # older import name
 
     pages_text: list[str] = []
-    with pdfplumber.open(str(path)) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text() or ""
+    with pymupdf.open(str(path)) as doc:
+        for page in doc:
+            # get_text("text") returns plain text in content-stream order,
+            # which preserves Devanagari logical order (matras in place).
+            text = page.get_text("text") or ""
             if text.strip():
                 pages_text.append(text)
 
