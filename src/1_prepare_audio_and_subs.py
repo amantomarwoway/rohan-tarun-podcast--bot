@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-Step 1: Parse PDF (or DOCX) speech files, convert Hinglish/English to phonetic
-Devanagari for Kokoro-82M Hindi TTS, generate dual-voice local TTS audio,
-measure exact durations with ffprobe, and build a dynamic Hinglish .ass
-subtitle file.
+Step 1: Parse PDF/DOCX speech files (written in Devanagari by the user),
+generate dual-voice local Kokoro-82M Hindi TTS audio (text used AS-IS,
+no transliteration), measure exact durations with ffprobe, and build a
+dynamic .ass subtitle file.
 
 Kokoro-82M (local, CPU, no API keys):
 - Rohan -> hm_omega  (speed 1.08)
 - Tarun -> hm_psi    (speed 0.93)
-
-Supported speech input formats: .pdf (primary), .docx (fallback).
 """
 
 from __future__ import annotations
@@ -26,8 +24,6 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 from docx import Document
-from indic_transliteration import sanscript
-from indic_transliteration.sanscript import transliterate
 from kokoro import KPipeline
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +39,6 @@ TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.pdf"
 ROHAN_AVATAR = "input/rohan_avatar.png"
 TARUN_AVATAR = "input/tarun_avatar.png"
 
-# Kokoro Hindi male voices. Pitch is NOT a Kokoro parameter; only speed.
 VOICES = {
     "Rohan": {"voice": "hm_omega", "speed": 1.08},
     "Tarun": {"voice": "hm_psi", "speed": 0.93},
@@ -71,19 +66,6 @@ def _read_docx_paragraphs(path: Path) -> list[str]:
 
 
 def _read_pdf_paragraphs(path: Path) -> list[str]:
-    """
-    Extract paragraphs from a PDF speech file.
-
-    Strategy:
-      1. Extract text from all pages.
-      2. If the PDF has blank lines between paragraphs (\\n\\n) -> split on that.
-      3. Otherwise -> treat each non-empty line as a paragraph.
-      4. Join wrapped lines inside each paragraph with single spaces.
-
-    Note: For best results, keep one speaker turn per paragraph in your source
-    document (with Enter between turns) and export to PDF without extra blank
-    lines/pages.
-    """
     try:
         import pdfplumber
     except ImportError as exc:
@@ -101,16 +83,13 @@ def _read_pdf_paragraphs(path: Path) -> list[str]:
 
     full_text = "\n".join(pages_text)
 
-    # Try blank-line separated blocks first (typical when exported from Word).
     blocks = [b.strip() for b in re.split(r"\n\s*\n", full_text) if b.strip()]
 
     if len(blocks) > 1:
         paragraphs = blocks
     else:
-        # No blank lines - one paragraph per non-empty line.
         paragraphs = [line.strip() for line in full_text.split("\n") if line.strip()]
 
-    # Collapse internal wrapped-line newlines within each paragraph.
     paragraphs = [" ".join(p.split()) for p in paragraphs]
     return paragraphs
 
@@ -127,8 +106,7 @@ def read_non_empty_paragraphs(file_path: Path) -> list[str]:
         paragraphs = _read_docx_paragraphs(file_path)
     else:
         raise ValueError(
-            f"Unsupported file format: {suffix}. "
-            "Use .pdf or .docx for speech input files."
+            f"Unsupported file format: {suffix}. Use .pdf or .docx."
         )
 
     if not paragraphs:
@@ -138,74 +116,19 @@ def read_non_empty_paragraphs(file_path: Path) -> list[str]:
 
 
 def parse_rohan_turns() -> list[str]:
-    """1 non-empty paragraph = 1 Rohan turn."""
     return read_non_empty_paragraphs(ROHAN_DOCX)
 
 
 def parse_tarun_answers() -> list[str]:
-    """1 non-empty paragraph = 1 Tarun answer."""
     return read_non_empty_paragraphs(TARUN_DOCX)
 
 
 # ---------------------------------------------------------------------------
-# Kokoro text prep: convert Latin/Hinglish/English -> phonetic Devanagari
-# Kokoro Hindi voices expect Devanagari phonemes.
+# TTS text prep: AS-IS only (no transliteration, no replacements)
 # ---------------------------------------------------------------------------
 
-def _translit_core(core: str) -> str:
-    """Phonetic Devanagari for one word; acronyms spelled out letter-by-letter."""
-    if core.isupper() and core.isalpha() and 2 <= len(core) <= 5:
-        # AI -> "ए आई" (each letter transliterated separately)
-        letters = [
-            transliterate(ch, sanscript.ITRANS, sanscript.DEVANAGARI)
-            for ch in core
-        ]
-        return " ".join(letters)
-    return transliterate(core, sanscript.ITRANS, sanscript.DEVANAGARI)
-
-
-def to_devanagari(text: str) -> str:
-    """
-    Convert every Latin/Hinglish/English token to phonetic Devanagari so
-    Kokoro's Hindi voices pronounce them with an Indian accent.
-    - Digits are kept (Kokoro handles them).
-    - '%' -> 'प्रतिशत', '&' -> 'और', '₹' -> 'रुपये'.
-    - Acronyms (AI, CEO, GST...) are spelled out letter-by-letter.
-    """
-    text = text.replace("%", " प्रतिशत ")
-    text = text.replace("&", " और ")
-    text = text.replace("₹", " रुपये ")
-    text = text.replace("।", ".")
-
-    parts: list[str] = []
-    for token in re.split(r"(\s+)", text):
-        if not token.strip():
-            parts.append(token)
-            continue
-
-        m = re.match(
-            r"^([^\w\u0900-\u097F]*)(.*?)([^\w\u0900-\u097F]*)$",
-            token,
-            re.UNICODE,
-        )
-        lead, core, trail = m.groups() if m else ("", token, "")
-
-        if not core:
-            parts.append(token)
-            continue
-
-        # Already Devanagari or digits - keep as-is.
-        if re.search(r"[\u0900-\u097F]", core) or re.search(r"\d", core):
-            parts.append(token)
-            continue
-
-        try:
-            trans = _translit_core(core)
-            parts.append(f"{lead}{trans}{trail}")
-        except Exception:
-            parts.append(token)
-
-    return "".join(parts)
+def _normalize_for_tts(text: str) -> str:
+    return " ".join(text.split())
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +148,6 @@ def _get_pipeline() -> KPipeline:
             device="cpu",
         )
     except TypeError:
-        # Older kokoro builds may not accept device kwarg.
         _PIPELINE = KPipeline(
             lang_code="h",
             repo_id="hexgrad/Kokoro-82M",
@@ -244,8 +166,7 @@ def _run_ffmpeg(command: list[str], label: str) -> None:
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(
-            f"FFmpeg failed ({label})\n"
-            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+            f"FFmpeg failed ({label})\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
 
 
@@ -290,8 +211,7 @@ def synthesize_tts(
                     p.unlink()
 
             print(
-                f"[kokoro] voice={voice} speed={speed} chars={len(text)} "
-                f"attempt={attempt}",
+                f"[kokoro] voice={voice} speed={speed} chars={len(text)} attempt={attempt}",
                 flush=True,
             )
 
@@ -385,7 +305,7 @@ def make_speech_segment(
     mp3_path = AUDIO_DIR / f"{base_name}.mp3"
     wav_path = AUDIO_DIR / f"{base_name}.wav"
 
-    tts_text = to_devanagari(text)
+    tts_text = _normalize_for_tts(text)
 
     print(
         f"[tts] {speaker} {role} turn {turn_id} "
@@ -393,7 +313,7 @@ def make_speech_segment(
         flush=True,
     )
     print(
-        f"      text: {text[:100]}{'...' if len(text) > 100 else ''}",
+        f"      text: {tts_text[:100]}{'...' if len(tts_text) > 100 else ''}",
         flush=True,
     )
 
@@ -500,7 +420,7 @@ def build_timeline(
 
 
 # ---------------------------------------------------------------------------
-# ASS captions (original Hinglish text preserved)
+# ASS captions
 # ---------------------------------------------------------------------------
 
 def chunk_words(text: str, max_words: int = 5) -> list[str]:
@@ -537,7 +457,7 @@ def ass_time_from_centiseconds(total_cs: int) -> str:
 
 def write_ass_captions(segments: list[dict[str, Any]]) -> None:
     header = """[Script Info]
-; Dynamic Hinglish captions for Rohan & Tarun podcast
+; Dynamic captions for Rohan & Tarun podcast
 ScriptType: v4.00+
 PlayResX: 1920
 PlayResY: 1080
@@ -607,7 +527,7 @@ def main() -> None:
         print(
             f"[warn] Turn count mismatch: Rohan={len(questions)}, Tarun={len(answers)}. "
             f"Common {min(len(questions), len(answers))} pairs alternating chalenge, "
-            f"extra turns SOLO ke roop me add honge (koi word drop nahi hoga).",
+            f"extra turns SOLO ke roop me add honge.",
             flush=True,
         )
 
@@ -629,6 +549,7 @@ def main() -> None:
         },
         "tts_engine": "kokoro-82m",
         "voices": {k: v["voice"] for k, v in VOICES.items()},
+        "transliteration": "disabled (text used as-is)",
     }
 
     TIMELINE_PATH.write_text(json.dumps(timeline, indent=2, ensure_ascii=False), encoding="utf-8")
