@@ -1,7 +1,8 @@
 # Text / DOCX / TTS / graphics
 python-docx==1.1.2
 indic-transliteration==2.3.45
-edge-tts>=7.3.0
+kokoro>=0.9.4
+misaki>=0.9.4
 Pillow==10.4.0
 
 # Wav2Lip CPU inference dependencies.
