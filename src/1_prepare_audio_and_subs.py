@@ -5,13 +5,17 @@ generate dual-voice local Kokoro-82M Hindi TTS audio (text used AS-IS,
 no transliteration), measure exact durations with ffprobe, and build a
 dynamic .ass subtitle file.
 
-PDF extraction uses PyMuPDF (fitz) - it reads Devanagari clusters correctly
-(matra + consonant stored as one unit), unlike pdfplumber which sorts by
-visual x/y coordinates and scrambles matras.
+PDF extraction strategy (auto):
+  1. PyMuPDF text layer  -> exact when PDF has a healthy ToUnicode map.
+  2. Garbled? -> pdftotext (Poppler) text layer.
+  3. Garbled? -> OCR with Tesseract (hin+eng) at 300 DPI.
 
-Kokoro-82M (local, CPU, no API keys):
-- Rohan -> hm_omega  (speed 1.08)
-- Tarun -> hm_psi    (speed 0.93)
+Why OCR: some PDFs (e.g. Word exports with WinAnsi-tagged Devanagari fonts)
+have a broken text layer. PyMuPDF then emits IPA garbage like "ɟ" "ɤ" "ɡ".
+OCR reads the rendered page image, so it does not depend on the text layer.
+
+Env override:
+  PDF_EXTRACT_MODE=auto|pymupdf|poppler|ocr   (default: auto)
 """
 
 from __future__ import annotations
@@ -69,45 +73,138 @@ def _read_docx_paragraphs(path: Path) -> list[str]:
     ]
 
 
-def _read_pdf_paragraphs(path: Path) -> list[str]:
+def _is_garbled(text: str) -> bool:
     """
-    Extract paragraphs from PDF using PyMuPDF (fitz).
-
-    PyMuPDF reads the original cluster text from PDFs (matra + consonant
-    stored as one logical unit), unlike pdfplumber which sorts by visual
-    x/y coordinates and scrambles Devanagari matras.
-
-    Strategy:
-      1. Extract text from every page.
-      2. If the PDF has blank lines between paragraphs (\\n\\n) -> split on that.
-      3. Otherwise -> treat each non-empty line as a paragraph.
-      4. Join wrapped lines inside each paragraph with single spaces.
+    Detect a broken PDF text layer (WinAnsi-tagged Devanagari -> IPA garbage).
+    Triggers on: IPA Extensions chars, private-use chars, U+FFFD, or a very
+    low Devanagari ratio.
     """
-    try:
-        import pymupdf  # PyMuPDF >= 1.24
-    except ImportError:
-        import fitz as pymupdf  # older import name
+    if not text or len(text) < 10:
+        return False
 
-    pages_text: list[str] = []
-    with pymupdf.open(str(path)) as doc:
-        for page in doc:
-            # get_text("text") returns plain text in content-stream order,
-            # which preserves Devanagari logical order (matras in place).
-            text = page.get_text("text") or ""
-            if text.strip():
-                pages_text.append(text)
+    ipa = sum(1 for c in text if "\u0250" <= c <= "\u02AF")
+    private = sum(1 for c in text if "\uE000" <= c <= "\uF8FF")
+    if ipa > 0 or private > 0 or "\ufffd" in text:
+        return True
 
-    full_text = "\n".join(pages_text)
+    devanagari = sum(1 for c in text if "\u0900" <= c <= "\u097F")
+    if len(text) > 40 and devanagari / len(text) < 0.35:
+        return True
 
+    return False
+
+
+def _split_paragraphs(full_text: str, from_ocr: bool = False) -> list[str]:
+    """
+    Paragraph splitting:
+      1. Blank-line blocks (\\n\\n) -> one paragraph per block.
+      2. Otherwise -> one non-empty line per paragraph.
+      3. OCR only: if no blank lines, merge wrapped lines into paragraphs
+         (a paragraph closes on sentence-ending punctuation . ? ! । ” " ').
+    """
     blocks = [b.strip() for b in re.split(r"\n\s*\n", full_text) if b.strip()]
 
     if len(blocks) > 1:
-        paragraphs = blocks
-    else:
-        paragraphs = [line.strip() for line in full_text.split("\n") if line.strip()]
+        return [" ".join(b.split()) for b in blocks]
 
-    paragraphs = [" ".join(p.split()) for p in paragraphs]
-    return paragraphs
+    lines = [ln.strip() for ln in full_text.split("\n") if ln.strip()]
+
+    if from_ocr and lines:
+        enders = ("।", "?", "!", ".", "”", '"', "'")
+        merged: list[str] = []
+        cur: list[str] = []
+        for ln in lines:
+            cur.append(ln)
+            if ln.endswith(enders):
+                merged.append(" ".join(" ".join(cur).split()))
+                cur = []
+        if cur:
+            merged.append(" ".join(" ".join(cur).split()))
+        return merged
+
+    return [" ".join(ln.split()) for ln in lines]
+
+
+def _extract_pymupdf(path: Path) -> str:
+    import pymupdf
+    out: list[str] = []
+    with pymupdf.open(str(path)) as doc:
+        for page in doc:
+            text = page.get_text("text") or ""
+            if text.strip():
+                out.append(text)
+    return "\n".join(out)
+
+
+def _extract_poppler(path: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["pdftotext", "-enc", "UTF-8", "-layout", str(path), "-"],
+            capture_output=True, text=True, timeout=180,
+        )
+    except Exception as exc:
+        print(f"[pdf] poppler failed: {exc}", flush=True)
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def _extract_ocr(path: Path) -> str:
+    import io
+    import pymupdf
+    import pytesseract
+    from PIL import Image
+
+    out: list[str] = []
+    with pymupdf.open(str(path)) as doc:
+        for page in doc:
+            pix = page.get_pixmap(dpi=300)
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            text = pytesseract.image_to_string(img, lang="hin+eng")
+            if text.strip():
+                out.append(text)
+    return "\n".join(out)
+
+
+def _read_pdf_paragraphs(path: Path) -> list[str]:
+    mode = os.environ.get("PDF_EXTRACT_MODE", "auto").strip().lower()
+
+    candidates: list[tuple[str, Any, bool]] = []
+    if mode in ("auto", "pymupdf"):
+        candidates.append(("pymupdf", _extract_pymupdf, False))
+    if mode in ("auto", "poppler"):
+        candidates.append(("poppler", _extract_poppler, False))
+    if mode in ("auto", "ocr"):
+        candidates.append(("ocr", _extract_ocr, True))
+
+    for name, extractor, from_ocr in candidates:
+        try:
+            text = extractor(path)
+        except Exception as exc:
+            print(f"[pdf] {name} failed: {exc}", flush=True)
+            continue
+
+        if not text or not text.strip():
+            print(f"[pdf] {name}: empty output", flush=True)
+            continue
+
+        if _is_garbled(text):
+            print(f"[pdf] {name}: garbled text detected -> trying next method", flush=True)
+            continue
+
+        paragraphs = _split_paragraphs(text, from_ocr=from_ocr)
+        print(f"[pdf] extracted via {name}: {len(paragraphs)} paragraph(s)", flush=True)
+        if paragraphs:
+            print(f"[pdf] first paragraph preview: {paragraphs[0][:120]}", flush=True)
+        return paragraphs
+
+    raise RuntimeError(
+        "PDF text extraction failed: every method (PyMuPDF / pdftotext / OCR) "
+        "returned garbled or empty text. Best fix: re-export the PDF from "
+        "Google Docs / LibreOffice / Chrome (they store clean Devanagari "
+        "clusters), or upload the DOCX version instead."
+    )
 
 
 def read_non_empty_paragraphs(file_path: Path) -> list[str]:
@@ -121,9 +218,7 @@ def read_non_empty_paragraphs(file_path: Path) -> list[str]:
     elif suffix == ".docx":
         paragraphs = _read_docx_paragraphs(file_path)
     else:
-        raise ValueError(
-            f"Unsupported file format: {suffix}. Use .pdf or .docx."
-        )
+        raise ValueError(f"Unsupported file format: {suffix}. Use .pdf or .docx.")
 
     if not paragraphs:
         raise ValueError(f"No text found in {file_path}")
@@ -566,6 +661,7 @@ def main() -> None:
         "tts_engine": "kokoro-82m",
         "voices": {k: v["voice"] for k, v in VOICES.items()},
         "transliteration": "disabled (text used as-is)",
+        "pdf_extract_mode": os.environ.get("PDF_EXTRACT_MODE", "auto"),
     }
 
     TIMELINE_PATH.write_text(json.dumps(timeline, indent=2, ensure_ascii=False), encoding="utf-8")
