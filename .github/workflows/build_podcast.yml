@@ -37,7 +37,8 @@ jobs:
             wget \
             git \
             libsndfile1 \
-            wamerican
+            wamerican \
+            espeak-ng
 
       - name: Install CPU-only PyTorch
         run: |
@@ -65,11 +66,19 @@ jobs:
             Wav2Lip/face_detection/detection/sfd/s3fd.pth
           key: wav2lip-gan-s3fd-v1
 
+      - name: Cache Kokoro-82M model weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/kokoro
+          key: kokoro-82m-v1
+
       - name: Cache lipsync clips (avoid re-running 45-min Step 2 on re-runs)
         uses: actions/cache@v4
         with:
           path: temp/lipsync
-          key: lipsync-${{ hashFiles('input/**', 'src/1_prepare_audio_and_subs.py', 'src/2_generate_lipsync.py') }}-v2
+          key: lipsync-${{ hashFiles('input/**', 'requirements.txt', 'src/1_prepare_audio_and_subs.py', 'src/2_generate_lipsync.py') }}-v3
           restore-keys: |
             lipsync-
 
