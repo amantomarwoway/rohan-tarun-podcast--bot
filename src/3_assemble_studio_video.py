@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """
-Step 3: Create studio card overlays with Pillow, composite active and inactive
-speakers over studio_bg.jpg, apply dynamic zoom, dimming, persona-specific
-audio mastering, concat all segments, and burn Hinglish .ass captions.
+Step 3: Composite transparent-PNG characters onto studio_bg.jpg,
+apply FORWARD (center-anchored, bottom-fixed) zoom on the active speaker,
+dim the inactive speaker, concat all segments, burn .ass captions,
+and validate the final MP4.
 
-Optimized + robust:
-- Live FFmpeg progress via `-progress pipe:1` (visible during final encode).
-- Per-command timeout so no hang can waste hours.
-- Lip-sync clip pre-validation; corrupt/0-frame clip -> static avatar fallback.
-- `shortest=1` on every overlay to prevent framesync deadlock.
-- Intermediate segments encoded with `ultrafast`; final burn with `veryfast`.
-- Intermediate segment files auto-deleted after concat to free disk.
-- Final MP4 validated via ffprobe (duration + streams).
+Layout:
+- Characters placed directly on studio_bg.jpg (no card frames/nameplates).
+- Character PNGs must have TRANSPARENT backgrounds.
+- Wav2Lip output has black bg (alpha dropped in inference); we restore
+  transparency by alpha-merging the original PNG's alpha channel.
 """
 
 from __future__ import annotations
@@ -24,15 +22,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
-
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
 TEMP_DIR = ROOT / "temp"
 
 TIMELINE_PATH = TEMP_DIR / "timeline.json"
 CAPTIONS_PATH = TEMP_DIR / "captions.ass"
-OVERLAY_DIR = TEMP_DIR / "overlays"
 SEGMENT_DIR = TEMP_DIR / "segments"
 LIPSYNC_DIR = TEMP_DIR / "lipsync"
 CONCAT_LIST_PATH = TEMP_DIR / "concat.txt"
@@ -49,29 +44,31 @@ TARUN_AVATAR = INPUT_DIR / "tarun_avatar.png"
 FPS = 25
 WIDTH = 1920
 HEIGHT = 1080
-CARD_SIZE = 600
 
-# Per-command timeouts (seconds).
-SEGMENT_TIMEOUT = 600       # 10 min for one speech/pause segment
-CONCAT_TIMEOUT = 1800       # 30 min for stream-copy concat
-FINAL_BURN_TIMEOUT = 5400   # 90 min for final caption burn
+# Character layout (transparent PNGs, scaled to CHAR_HEIGHT tall)
+CHAR_HEIGHT = 850
+ROHAN_CENTER_X = 480
+TARUN_CENTER_X = 1440
+BOTTOM_MARGIN = 30
 
-ROHAN_CARD_BOX = (180, 220, 780, 820)
-TARUN_CARD_BOX = (1140, 220, 1740, 820)
+# Forward zoom (active speaker)
+ZOOM_START = 1.0
+ZOOM_END = 1.06
+ZOOM_DURATION = 1.5
 
-ROHAN_CARD_X = 180
-TARUN_CARD_X = 1140
-CARD_Y = 220
+# Brightness dimming (RGB only; alpha preserved)
+DIM_ACTIVE_INACTIVE = 0.65
+DIM_PAUSE_BOTH = 0.80
 
-CYAN = (0, 220, 255)
-GOLD = (255, 190, 0)
-MUTED = (95, 105, 125)
+# Per-command timeouts (seconds)
+SEGMENT_TIMEOUT = 600
+CONCAT_TIMEOUT = 1800
+FINAL_BURN_TIMEOUT = 5400
 
 ROHAN_EQ = (
     "equalizer=f=3000:t=q:w=1.5:g=3,"
     "acompressor=threshold=-18dB:ratio=3:attack=5:release=50"
 )
-
 TARUN_EQ = (
     "equalizer=f=100:t=q:w=1:g=5,"
     "acompressor=threshold=-16dB:ratio=3.5:attack=10:release=80"
@@ -93,18 +90,11 @@ def run_ffmpeg(
     label: str = "ffmpeg",
     stream_progress: bool = False,
 ) -> None:
-    """
-    Run FFmpeg with a hard timeout.
-
-    When stream_progress=True, uses `-progress pipe:1` and prints a condensed
-    progress line every ~30s (useful for the long final caption burn).
-    """
     cmd_preview = " ".join(str(part) for part in command)
     log(f"[ffmpeg {label}] {cmd_preview[:400]}{'...' if len(cmd_preview) > 400 else ''}")
 
     full_cmd = list(command)
     if stream_progress:
-        # Insert -progress pipe:1 -nostats before the final output arg.
         full_cmd = full_cmd[:-1] + ["-progress", "pipe:1", "-nostats", full_cmd[-1]]
 
     proc = subprocess.Popen(
@@ -116,7 +106,6 @@ def run_ffmpeg(
         bufsize=1,
     )
 
-    # Drain stderr in background thread so stdout reader never blocks.
     stderr_lines: list[str] = []
 
     def drain_stderr() -> None:
@@ -129,7 +118,6 @@ def run_ffmpeg(
     stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
     stderr_thread.start()
 
-    # Watchdog: kill process if it exceeds timeout.
     timed_out = [False]
 
     def watchdog() -> None:
@@ -145,7 +133,6 @@ def run_ffmpeg(
     watchdog_thread = threading.Thread(target=watchdog, daemon=True)
     watchdog_thread.start()
 
-    # Read stdout (only meaningful with -progress pipe:1).
     progress_block: dict[str, str] = {}
     last_print = time.time()
 
@@ -165,7 +152,7 @@ def run_ffmpeg(
                     last_print = time.time()
                 progress_block = {}
     except Exception:
-        pass  # Process was killed; stdout closed abruptly.
+        pass
 
     proc.wait()
     watchdog_thread.join(timeout=2)
@@ -187,7 +174,6 @@ def run_ffmpeg(
 
 
 def probe_video_frames(path: Path) -> int:
-    """Return video packet count; 0 if file is missing or unusable."""
     if not path.exists() or path.stat().st_size == 0:
         return 0
     try:
@@ -212,103 +198,22 @@ def probe_video_frames(path: Path) -> int:
         return 0
 
 
-def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "DejaVuSans-Bold.ttf",
-        "DejaVuSans.ttf",
-    ]
-    for candidate in candidates:
-        try:
-            return ImageFont.truetype(candidate, size)
-        except OSError:
-            continue
-    return ImageFont.load_default()
-
-
-# ---------------------------------------------------------------------------
-# Pillow studio overlays
-# ---------------------------------------------------------------------------
-
-def draw_card_border(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], rgb: tuple[int, int, int], active: bool) -> None:
-    if active:
-        for width, alpha in ((28, 35), (20, 65), (12, 120), (6, 255)):
-            draw.rounded_rectangle(box, radius=36, outline=rgb + (alpha,), width=width)
-    else:
-        draw.rounded_rectangle(box, radius=36, outline=rgb + (180,), width=7)
-
-
-def draw_nameplate(draw: ImageDraw.ImageDraw, center_x: int, top_y: int, text: str, accent: tuple[int, int, int], active: bool) -> None:
-    plate_width = 460
-    plate_height = 54
-    left = center_x - plate_width // 2
-    right = left + plate_width
-    top = top_y
-    bottom = top + plate_height
-    outline = accent if active else MUTED
-
-    draw.rounded_rectangle(
-        (left, top, right, bottom),
-        radius=16,
-        fill=(7, 11, 18, 238),
-        outline=outline + (220,),
-        width=2,
-    )
-    draw.text(
-        (center_x, top + plate_height // 2 - 1),
-        text,
-        font=load_font(24),
-        fill=(245, 247, 255, 255),
-        anchor="mm",
-    )
-
-
-def build_overlay(active_speaker: str | None, output_path: Path) -> None:
-    image = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-
-    rohan_active = active_speaker == "Rohan"
-    tarun_active = active_speaker == "Tarun"
-
-    draw_card_border(draw, ROHAN_CARD_BOX, CYAN if rohan_active else MUTED, rohan_active)
-    draw_card_border(draw, TARUN_CARD_BOX, GOLD if tarun_active else MUTED, tarun_active)
-
-    draw_nameplate(draw, 480, 836, "ROHAN  •  Questioner", CYAN, rohan_active)
-    draw_nameplate(draw, 1440, 836, "TARUN  •  Mentor", GOLD, tarun_active)
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG")
-
-
-def create_overlays() -> dict[str, Path]:
-    OVERLAY_DIR.mkdir(parents=True, exist_ok=True)
-    overlays = {
-        "Rohan": OVERLAY_DIR / "frame_rohan.png",
-        "Tarun": OVERLAY_DIR / "frame_tarun.png",
-        "pause": OVERLAY_DIR / "frame_pause.png",
-    }
-    build_overlay("Rohan", overlays["Rohan"])
-    build_overlay("Tarun", overlays["Tarun"])
-    build_overlay(None, overlays["pause"])
-    return overlays
-
-
 # ---------------------------------------------------------------------------
 # Pause segment
 # ---------------------------------------------------------------------------
 
-def build_pause_segment(output_path: Path, overlay_path: Path, duration: float) -> None:
+def build_pause_segment(output_path: Path, duration: float) -> None:
+    dim = DIM_PAUSE_BOTH
+
     filter_complex = (
         "[0:v]scale=1920:1080,setsar=1[bg];"
-        "[1:v]scale=600:600:force_original_aspect_ratio=increase,"
-        "crop=600:600,eq=brightness=-0.08[rohan];"
-        "[2:v]scale=600:600:force_original_aspect_ratio=increase,"
-        "crop=600:600,eq=brightness=-0.08[tarun];"
-        "[bg][rohan]overlay=x=180:y=220:shortest=1[bg1];"
-        "[bg1][tarun]overlay=x=1140:y=220:shortest=1[bg2];"
-        "[bg2][3:v]overlay=0:0:shortest=1[outv];"
-        "[4:a]anull[outa]"
+        f"[1:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,format=rgba,"
+        f"colorchannelmixer=rr={dim}:gg={dim}:bb={dim}:aa=1[rohan];"
+        f"[2:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,format=rgba,"
+        f"colorchannelmixer=rr={dim}:gg={dim}:bb={dim}:aa=1[tarun];"
+        f"[bg][rohan]overlay=x={ROHAN_CENTER_X}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
+        f"[bg1][tarun]overlay=x={TARUN_CENTER_X}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[outv];"
+        "[3:a]anull[outa]"
     )
 
     command = [
@@ -316,7 +221,6 @@ def build_pause_segment(output_path: Path, overlay_path: Path, duration: float) 
         "-loop", "1", "-framerate", str(FPS), "-i", str(STUDIO_BG),
         "-loop", "1", "-framerate", str(FPS), "-i", str(ROHAN_AVATAR),
         "-loop", "1", "-framerate", str(FPS), "-i", str(TARUN_AVATAR),
-        "-loop", "1", "-framerate", str(FPS), "-i", str(overlay_path),
         "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
         "-filter_complex", filter_complex,
         "-map", "[outv]", "-map", "[outa]",
@@ -334,7 +238,7 @@ def build_pause_segment(output_path: Path, overlay_path: Path, duration: float) 
 # Speech segment
 # ---------------------------------------------------------------------------
 
-def build_speech_segment(segment: dict[str, Any], overlay_path: Path, output_path: Path) -> None:
+def build_speech_segment(segment: dict[str, Any], output_path: Path) -> None:
     index = int(segment["index"])
     speaker = segment["speaker"]
     duration = float(segment["duration"])
@@ -346,89 +250,114 @@ def build_speech_segment(segment: dict[str, Any], overlay_path: Path, output_pat
         raise FileNotFoundError(f"Audio not found: {audio_path}")
 
     if speaker == "Rohan":
-        active_x = ROHAN_CARD_X
-        inactive_x = TARUN_CARD_X
+        active_center_x = ROHAN_CENTER_X
+        inactive_center_x = TARUN_CENTER_X
         active_avatar = ROHAN_AVATAR
         inactive_avatar = TARUN_AVATAR
         audio_eq = ROHAN_EQ
     elif speaker == "Tarun":
-        active_x = TARUN_CARD_X
-        inactive_x = ROHAN_CARD_X
+        active_center_x = TARUN_CENTER_X
+        inactive_center_x = ROHAN_CENTER_X
         active_avatar = TARUN_AVATAR
         inactive_avatar = ROHAN_AVATAR
         audio_eq = TARUN_EQ
     else:
         raise ValueError(f"Unsupported speaker: {speaker}")
 
-    # Validate lip-sync clip. If corrupt / empty, fall back to a static zoomed avatar.
     lip_frames = probe_video_frames(lip_path)
     use_lipsync = lip_frames > 0
     if not use_lipsync:
         log(f"[warn] Lip-sync clip invalid or missing for segment {index} "
             f"(frames={lip_frames}); using static avatar fallback.")
 
-    if use_lipsync:
-        active_filter = (
-            "setpts=PTS-STARTPTS,"
-            "fps=25,"
-            "scale=600:600:force_original_aspect_ratio=increase,"
-            "crop=600:600,"
-            "scale='600+36*min(t/1.5,1)':'600+36*min(t/1.5,1)':eval=frame,"
-            "crop=600:600,"
-            "tpad=stop_mode=clone:stop_duration=5,"
-            f"trim=duration={duration:.6f},"
-            "setpts=PTS-STARTPTS"
-        )
-        active_input_args = ["-i", str(lip_path)]
-    else:
-        # Static avatar fallback (no eval=frame, no moving scale) - 100% safe.
-        active_filter = (
-            "scale=600:600:force_original_aspect_ratio=increase,"
-            "crop=600:600,"
-            f"tpad=stop_mode=clone:stop_duration={duration + 2:.3f},"
-            f"trim=duration={duration:.6f},"
-            "setpts=PTS-STARTPTS"
-        )
-        active_input_args = ["-loop", "1", "-framerate", str(FPS), "-i", str(active_avatar)]
+    zoom_range = ZOOM_END - ZOOM_START
+    zoom_w = f"iw*(1+{zoom_range}*min(t/{ZOOM_DURATION},1))"
+    zoom_h = f"ih*(1+{zoom_range}*min(t/{ZOOM_DURATION},1))"
 
     inactive_filter = (
-        "scale=600:600:force_original_aspect_ratio=increase,"
-        "crop=600:600,"
-        "eq=brightness=-0.16"
+        f"scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
+        "format=rgba,"
+        f"colorchannelmixer=rr={DIM_ACTIVE_INACTIVE}:gg={DIM_ACTIVE_INACTIVE}:bb={DIM_ACTIVE_INACTIVE}:aa=1"
     )
 
-    filter_complex = (
-        "[0:v]scale=1920:1080,setsar=1[bg];"
-        f"[1:v]{active_filter}[active];"
-        f"[2:v]{inactive_filter}[inactive];"
-        f"[bg][inactive]overlay=x={inactive_x}:y={CARD_Y}:shortest=1[bg1];"
-        f"[bg1][active]overlay=x={active_x}:y={CARD_Y}:shortest=1[bg2];"
-        "[bg2][3:v]overlay=0:0:shortest=1[outv];"
-        "[4:a]aresample=44100:async=1:first_pts=0,"
-        "aformat=channel_layouts=stereo,"
-        f"{audio_eq},"
-        "apad=pad_dur=1,"
-        f"atrim=duration={duration:.6f},"
-        "asetpts=PTS-STARTPTS[outa]"
-    )
+    if use_lipsync:
+        filter_complex = (
+            "[0:v]scale=1920:1080,setsar=1[bg];"
+            f"[1:v]setpts=PTS-STARTPTS,fps={FPS},"
+            f"scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
+            "format=rgba,"
+            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            "tpad=stop_mode=clone:stop_duration=5,"
+            f"trim=duration={duration:.6f},"
+            "setpts=PTS-STARTPTS[lip];"
+            f"[2:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
+            "format=rgba,"
+            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            "alphaextract[alpha];"
+            "[lip][alpha]alphamerge[active];"
+            f"[3:v]{inactive_filter}[inactive];"
+            f"[bg][inactive]overlay=x={inactive_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
+            f"[bg1][active]overlay=x={active_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[outv];"
+            "[4:a]aresample=44100:async=1:first_pts=0,"
+            "aformat=channel_layouts=stereo,"
+            f"{audio_eq},"
+            "apad=pad_dur=1,"
+            f"atrim=duration={duration:.6f},"
+            "asetpts=PTS-STARTPTS[outa]"
+        )
 
-    command = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-loop", "1", "-framerate", str(FPS), "-i", str(STUDIO_BG),
-        *active_input_args,
-        "-loop", "1", "-framerate", str(FPS), "-i", str(inactive_avatar),
-        "-loop", "1", "-framerate", str(FPS), "-i", str(overlay_path),
-        "-i", str(audio_path),
-        "-filter_complex", filter_complex,
-        "-map", "[outv]", "-map", "[outa]",
-        "-t", f"{duration:.6f}",
-        "-r", str(FPS),
-        # Intermediate: ultrafast for speed (final re-encode fixes quality).
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-max_muxing_queue_size", "2048",
-        str(output_path),
-    ]
+        command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-framerate", str(FPS), "-i", str(STUDIO_BG),
+            "-i", str(lip_path),
+            "-loop", "1", "-framerate", str(FPS), "-i", str(active_avatar),
+            "-loop", "1", "-framerate", str(FPS), "-i", str(inactive_avatar),
+            "-i", str(audio_path),
+            "-filter_complex", filter_complex,
+            "-map", "[outv]", "-map", "[outa]",
+            "-t", f"{duration:.6f}",
+            "-r", str(FPS),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-max_muxing_queue_size", "2048",
+            str(output_path),
+        ]
+    else:
+        filter_complex = (
+            "[0:v]scale=1920:1080,setsar=1[bg];"
+            f"[1:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
+            "format=rgba,"
+            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            f"tpad=stop_mode=clone:stop_duration={duration + 2:.3f},"
+            f"trim=duration={duration:.6f},"
+            "setpts=PTS-STARTPTS[active];"
+            f"[2:v]{inactive_filter}[inactive];"
+            f"[bg][inactive]overlay=x={inactive_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
+            f"[bg1][active]overlay=x={active_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[outv];"
+            "[3:a]aresample=44100:async=1:first_pts=0,"
+            "aformat=channel_layouts=stereo,"
+            f"{audio_eq},"
+            "apad=pad_dur=1,"
+            f"atrim=duration={duration:.6f},"
+            "asetpts=PTS-STARTPTS[outa]"
+        )
+
+        command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-framerate", str(FPS), "-i", str(STUDIO_BG),
+            "-loop", "1", "-framerate", str(FPS), "-i", str(active_avatar),
+            "-loop", "1", "-framerate", str(FPS), "-i", str(inactive_avatar),
+            "-i", str(audio_path),
+            "-filter_complex", filter_complex,
+            "-map", "[outv]", "-map", "[outa]",
+            "-t", f"{duration:.6f}",
+            "-r", str(FPS),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-max_muxing_queue_size", "2048",
+            str(output_path),
+        ]
+
     run_ffmpeg(command, timeout=SEGMENT_TIMEOUT, label=f"seg_{index:03d}_{speaker.lower()}")
 
 
@@ -456,12 +385,10 @@ def concat_and_burn_captions(segment_paths: list[Path]) -> None:
     ]
     run_ffmpeg(concat_command, timeout=CONCAT_TIMEOUT, label="concat")
 
-    # Concat succeeded - delete intermediate segment files to free disk space
-    # before the final caption burn (which writes a large output file).
     freed = 0
     for path in segment_paths:
         if path == PAUSE_VIDEO_PATH:
-            continue  # pause is reused; keep it
+            continue
         try:
             if path.exists():
                 freed += path.stat().st_size
@@ -473,8 +400,7 @@ def concat_and_burn_captions(segment_paths: list[Path]) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     captions_arg = CAPTIONS_PATH.resolve().as_posix()
 
-    # Final: veryfast preset (faster than medium, quality still clean at crf 20).
-    log("[final] Burning Hinglish captions (veryfast, crf 20)...")
+    log("[final] Burning captions (veryfast, crf 20)...")
     final_command = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(CONCAT_VIDEO_PATH),
@@ -495,7 +421,6 @@ def concat_and_burn_captions(segment_paths: list[Path]) -> None:
 
 
 def validate_final_output(expected_duration: float) -> None:
-    """Verify final MP4 integrity, duration, and required streams."""
     if not FINAL_OUTPUT_PATH.exists() or FINAL_OUTPUT_PATH.stat().st_size == 0:
         raise RuntimeError("Final podcast output was not created or is empty.")
 
@@ -561,10 +486,9 @@ def main() -> None:
     log(f"[start] timeline segments={len(segments)} total_duration={expected_total:.2f}s")
 
     SEGMENT_DIR.mkdir(parents=True, exist_ok=True)
-    overlays = create_overlays()
 
     pause_duration = float(timeline.get("pause_duration", 0.5))
-    build_pause_segment(PAUSE_VIDEO_PATH, overlays["pause"], pause_duration)
+    build_pause_segment(PAUSE_VIDEO_PATH, pause_duration)
 
     segment_paths: list[Path] = []
     speech_count = 0
@@ -587,7 +511,7 @@ def main() -> None:
         log(f"[segment {speech_count}/{total_speech}] "
             f"index={index} speaker={speaker} duration={segment['duration']:.3f}s")
 
-        build_speech_segment(segment, overlays[speaker], output_path)
+        build_speech_segment(segment, output_path)
         segment_paths.append(output_path)
 
     concat_and_burn_captions(segment_paths)
