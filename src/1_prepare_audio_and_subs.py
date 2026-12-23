@@ -318,7 +318,8 @@ def chunk_words(text: str, max_words: int = 5) -> list[str]:
     for start in range(0, len(words), max_words):
         chunks.append(" ".join(words[start : start + max_words]))
     if len(chunks) > 1 and len(chunks[-1].split()) < 4:
-        chunks[-2] = f"{chunks[-2]} {chunks.pop()}"
+        last_chunk = chunks.pop()
+        chunks[-1] = f"{chunks[-1]} {last_chunk}"
     return chunks
 
 
