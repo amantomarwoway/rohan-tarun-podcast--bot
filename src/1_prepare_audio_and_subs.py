@@ -4,7 +4,13 @@ Step 1: Parse DOCX files, transliterate Hinglish -> Devanagari for TTS,
 generate dual-voice Edge TTS audio, measure exact durations with ffprobe,
 and build a dynamic Hinglish .ass subtitle file.
 
-Podcast mode: 1 non-empty paragraph = 1 speaker turn (no strict '?' required).
+Podcast mode (dynamic):
+- 1 non-empty paragraph = 1 speaker turn.
+- Rohan aur Tarun ke paragraph counts mismatch ho sakte hain.
+- Common pairs alternating chalti hain (Rohan -> pause -> Tarun -> pause).
+- Jo extra turns bachte hain (kisi bhi speaker ke), wo SOLO turns ban jaate hain
+  (active speaker bolta hai, doosra listener mode me rehta hai).
+- Koi word drop ya alter nahi hota.
 """
 
 from __future__ import annotations
@@ -38,16 +44,8 @@ TARUN_AVATAR = "input/tarun_avatar.png"
 
 VOICE = "hi-IN-MadhurNeural"
 VOICES = {
-    "Rohan": {
-        "voice": VOICE,
-        "rate": "+8%",
-        "pitch": "+7Hz",
-    },
-    "Tarun": {
-        "voice": VOICE,
-        "rate": "-7%",
-        "pitch": "-9Hz",
-    },
+    "Rohan": {"voice": VOICE, "rate": "+8%", "pitch": "+7Hz"},
+    "Tarun": {"voice": VOICE, "rate": "-7%", "pitch": "-9Hz"},
 }
 
 PAUSE_SECONDS = 0.5
@@ -66,9 +64,9 @@ def read_non_empty_paragraphs(docx_path: Path) -> list[str]:
 
     document = Document(str(docx_path))
     paragraphs = [
-        paragraph.text.strip()
-        for paragraph in document.paragraphs
-        if paragraph.text and paragraph.text.strip()
+        p.text.strip()
+        for p in document.paragraphs
+        if p.text and p.text.strip()
     ]
 
     if not paragraphs:
@@ -77,35 +75,14 @@ def read_non_empty_paragraphs(docx_path: Path) -> list[str]:
     return paragraphs
 
 
+def parse_rohan_turns() -> list[str]:
+    """1 non-empty paragraph = 1 Rohan turn (question ya statement, dono chalega)."""
+    return read_non_empty_paragraphs(ROHAN_DOCX)
+
+
 def parse_tarun_answers() -> list[str]:
-    """Each non-empty paragraph is one complete Tarun answer."""
+    """1 non-empty paragraph = 1 Tarun answer (multi-sentence chalega)."""
     return read_non_empty_paragraphs(TARUN_DOCX)
-
-
-def parse_rohan_turns(expected_count: int) -> list[str]:
-    """
-    Podcast mode:
-    1 non-empty paragraph = 1 Rohan turn (question OR statement).
-    Paragraphs are already separated by Enter in the DOCX.
-    """
-    paragraphs = read_non_empty_paragraphs(ROHAN_DOCX)
-
-    if len(paragraphs) == expected_count:
-        return paragraphs
-
-    # Fallback: if Rohan DOCX has everything in one big paragraph,
-    # split by '?' while keeping any trailing statement as a turn.
-    text = re.sub(r"\s+", " ", " ".join(paragraphs)).strip()
-    parts = [p.strip() for p in re.split(r"(?<=\?)", text) if p.strip()]
-
-    if len(parts) == expected_count:
-        return parts
-
-    raise ValueError(
-        f"Turn count mismatch: Rohan DOCX me {len(paragraphs)} paragraph(s) "
-        f"hain, lekin Tarun DOCX me {expected_count} paragraph(s) hain. "
-        "Dono DOCX me har turn ko alag paragraph (Enter) me rakho aur ginti barabar karo."
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +90,6 @@ def parse_rohan_turns(expected_count: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def to_devanagari(text: str) -> str:
-    """Transliterate Latin/Hinglish to Devanagari only for TTS pronunciation."""
     try:
         return transliterate(text, sanscript.ITRANS, sanscript.DEVANAGARI)
     except Exception as exc:
@@ -125,29 +101,12 @@ def to_devanagari(text: str) -> str:
 # TTS + ffprobe + WAV conversion
 # ---------------------------------------------------------------------------
 
-async def _edge_tts_save(
-    text: str,
-    voice: str,
-    rate: str,
-    pitch: str,
-    output_path: Path,
-) -> None:
-    communicate = edge_tts.Communicate(
-        text=text,
-        voice=voice,
-        rate=rate,
-        pitch=pitch,
-    )
+async def _edge_tts_save(text: str, voice: str, rate: str, pitch: str, output_path: Path) -> None:
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
     await communicate.save(str(output_path))
 
 
-def synthesize_tts(
-    text: str,
-    voice: str,
-    rate: str,
-    pitch: str,
-    output_path: Path,
-) -> None:
+def synthesize_tts(text: str, voice: str, rate: str, pitch: str, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     last_error: Exception | None = None
@@ -174,62 +133,36 @@ def synthesize_tts(
 
 def probe_duration(media_path: Path) -> float:
     command = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
         str(media_path),
     ]
-
     result = subprocess.run(command, capture_output=True, text=True)
-
     if result.returncode != 0:
         raise RuntimeError(
-            f"ffprobe failed for {media_path}\n"
-            f"STDOUT: {result.stdout}\n"
-            f"STDERR: {result.stderr}"
+            f"ffprobe failed for {media_path}\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}"
         )
-
     try:
         duration = float(result.stdout.strip())
     except ValueError as exc:
-        raise RuntimeError(
-            f"Could not parse ffprobe duration for {media_path}: {result.stdout!r}"
-        ) from exc
-
+        raise RuntimeError(f"Could not parse ffprobe duration for {media_path}: {result.stdout!r}") from exc
     if duration <= 0:
         raise RuntimeError(f"Invalid duration for {media_path}: {duration}")
-
     return duration
 
 
 def convert_to_wav(mp3_path: Path, wav_path: Path) -> None:
     command = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(mp3_path),
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(mp3_path),
+        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
         str(wav_path),
     ]
-
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(
-            f"WAV conversion failed for {mp3_path}\n"
-            f"STDOUT: {result.stdout}\n"
-            f"STDERR: {result.stderr}"
+            f"WAV conversion failed for {mp3_path}\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}"
         )
 
 
@@ -255,10 +188,7 @@ def make_speech_segment(
 
     tts_text = to_devanagari(text)
 
-    print(
-        f"[tts] {speaker} {role} turn {turn_id} "
-        f"({voice_config['rate']}, {voice_config['pitch']})"
-    )
+    print(f"[tts] {speaker} {role} turn {turn_id} ({voice_config['rate']}, {voice_config['pitch']})")
     print(f"      text: {text[:100]}{'...' if len(text) > 100 else ''}")
 
     synthesize_tts(
@@ -291,12 +221,7 @@ def make_speech_segment(
     }
 
 
-def make_pause_segment(
-    index: int,
-    turn_id: int,
-    start: float,
-    duration: float,
-) -> dict[str, Any]:
+def make_pause_segment(index: int, turn_id: int, start: float, duration: float) -> dict[str, Any]:
     return {
         "index": index,
         "type": "pause",
@@ -318,60 +243,65 @@ def build_timeline(
     questions: list[str],
     answers: list[str],
 ) -> tuple[list[dict[str, Any]], float]:
-    if len(questions) != len(answers):
-        raise ValueError(
-            f"Turn count mismatch: Rohan ke {len(questions)} turn(s) aur "
-            f"Tarun ke {len(answers)} turn(s) hain. Dono barabar hone chahiye."
-        )
-
+    """
+    Dynamic timeline:
+      1. Common pairs: Rohan -> pause -> Tarun -> pause
+      2. Extra Rohan turns: solo Rohan (Tarun listening)
+      3. Extra Tarun turns: solo Tarun (Rohan listening)
+      4. Trailing pause strip kar diya jaata hai
+    """
     segments: list[dict[str, Any]] = []
     cursor = 0.0
 
-    for turn_id, (question, answer) in enumerate(zip(questions, answers), start=1):
-        # Rohan turn (question or statement)
-        question_segment = make_speech_segment(
+    def add_speech(speaker: str, role: str, text: str, turn_id: int) -> None:
+        nonlocal cursor
+        seg = make_speech_segment(
             index=len(segments),
             turn_id=turn_id,
-            speaker="Rohan",
-            role="question",
-            text=question,
+            speaker=speaker,
+            role=role,
+            text=text,
             start=cursor,
         )
-        segments.append(question_segment)
-        cursor = question_segment["end"]
+        segments.append(seg)
+        cursor = seg["end"]
 
-        # Mandatory 0.5-second pause after Rohan turn
-        pause_segment = make_pause_segment(
+    def add_pause(turn_id: int) -> None:
+        nonlocal cursor
+        seg = make_pause_segment(
             index=len(segments),
             turn_id=turn_id,
             start=cursor,
             duration=PAUSE_SECONDS,
         )
-        segments.append(pause_segment)
-        cursor = pause_segment["end"]
+        segments.append(seg)
+        cursor = seg["end"]
 
-        # Tarun turn (complete multi-sentence answer)
-        answer_segment = make_speech_segment(
-            index=len(segments),
-            turn_id=turn_id,
-            speaker="Tarun",
-            role="answer",
-            text=answer,
-            start=cursor,
-        )
-        segments.append(answer_segment)
-        cursor = answer_segment["end"]
+    pair_count = min(len(questions), len(answers))
 
-        # Pause before next Rohan turn
-        if turn_id < len(questions):
-            pause_segment = make_pause_segment(
-                index=len(segments),
-                turn_id=turn_id,
-                start=cursor,
-                duration=PAUSE_SECONDS,
-            )
-            segments.append(pause_segment)
-            cursor = pause_segment["end"]
+    # 1. Common pairs
+    for turn_id in range(1, pair_count + 1):
+        add_speech("Rohan", "question", questions[turn_id - 1], turn_id)
+        add_pause(turn_id)
+        add_speech("Tarun", "answer", answers[turn_id - 1], turn_id)
+        add_pause(turn_id)
+
+    # 2. Extra Rohan turns (solo)
+    for i, q in enumerate(questions[pair_count:]):
+        turn_id = pair_count + i + 1
+        add_speech("Rohan", "question", q, turn_id)
+        add_pause(turn_id)
+
+    # 3. Extra Tarun turns (solo)
+    for i, a in enumerate(answers[pair_count:]):
+        turn_id = pair_count + i + 1
+        add_speech("Tarun", "answer", a, turn_id)
+        add_pause(turn_id)
+
+    # 4. Trailing pause remove
+    if segments and segments[-1]["type"] == "pause":
+        segments.pop()
+        cursor = segments[-1]["end"]
 
     return segments, cursor
 
@@ -384,14 +314,11 @@ def chunk_words(text: str, max_words: int = 5) -> list[str]:
     words = re.findall(r"\S+", " ".join(text.split()))
     if not words:
         return []
-
     chunks: list[str] = []
     for start in range(0, len(words), max_words):
         chunks.append(" ".join(words[start : start + max_words]))
-
     if len(chunks) > 1 and len(chunks[-1].split()) < 4:
         chunks[-2] = f"{chunks[-2]} {chunks.pop()}"
-
     return chunks
 
 
@@ -433,7 +360,6 @@ Style: Default,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-
     lines = [header.rstrip(), ""]
 
     for segment in segments:
@@ -451,10 +377,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         for chunk_index, chunk in enumerate(chunks):
             start_seconds = segment_start + (segment_duration * chunk_index / chunk_count)
             end_seconds = segment_start + (segment_duration * (chunk_index + 1) / chunk_count)
-
             start_cs = round(start_seconds * 100)
             end_cs = round(end_seconds * 100)
-
             if end_cs <= start_cs:
                 end_cs = start_cs + 1
 
@@ -477,13 +401,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def main() -> None:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
+    print("[1/3] Parsing Rohan turns...")
+    questions = parse_rohan_turns()
+    print(f"      Rohan: {len(questions)} turn(s).")
+
     print("[1/3] Parsing Tarun answers...")
     answers = parse_tarun_answers()
-    print(f"      Found {len(answers)} answer block(s).")
+    print(f"      Tarun: {len(answers)} answer(s).")
 
-    print("[1/3] Parsing Rohan turns...")
-    questions = parse_rohan_turns(expected_count=len(answers))
-    print(f"      Found {len(questions)} Rohan turn(s).")
+    if len(questions) != len(answers):
+        print(
+            f"[warn] Turn count mismatch: Rohan={len(questions)}, Tarun={len(answers)}. "
+            f"Common {min(len(questions), len(answers))} pairs alternating chalenge, "
+            f"extra turns SOLO ke roop me add honge (koi word drop nahi hoga)."
+        )
 
     segments, total_duration = build_timeline(questions, answers)
 
@@ -494,13 +425,16 @@ def main() -> None:
         "pause_duration": PAUSE_SECONDS,
         "total_duration": round(total_duration, 6),
         "segments": segments,
+        "counts": {
+            "rohan_turns": len(questions),
+            "tarun_answers": len(answers),
+            "paired": min(len(questions), len(answers)),
+            "solo_rohan": max(0, len(questions) - len(answers)),
+            "solo_tarun": max(0, len(answers) - len(questions)),
+        },
     }
 
-    TIMELINE_PATH.write_text(
-        json.dumps(timeline, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
+    TIMELINE_PATH.write_text(json.dumps(timeline, indent=2, ensure_ascii=False), encoding="utf-8")
     write_ass_captions(segments)
 
     print(f"[done] Wrote {TIMELINE_PATH}")
