@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -86,12 +87,171 @@ def parse_tarun_answers() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Phonetic transliteration
+# Smart phonetic transliteration (dictionary + morphology based)
 # ---------------------------------------------------------------------------
 
+_ENGLISH_DICT: set[str] = set()
+_DICT_LOADED = False
+
+
+def _load_english_dict() -> None:
+    """Load system English dictionary (~100k words) once."""
+    global _ENGLISH_DICT, _DICT_LOADED
+    if _DICT_LOADED:
+        return
+    _DICT_LOADED = True
+
+    paths = [
+        "/usr/share/dict/words",
+        "/usr/share/dict/american-english",
+        "/usr/share/dict/british-english",
+    ]
+    for path in paths:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    _ENGLISH_DICT = {line.strip().lower() for line in f if line.strip()}
+                print(f"[dict] Loaded {len(_ENGLISH_DICT)} English words from {path}", flush=True)
+                return
+            except Exception as exc:
+                print(f"[warn] Failed to read {path}: {exc}", flush=True)
+    print("[warn] No English dictionary found; using heuristics only", flush=True)
+
+
+# FIXED list: very common Hinglish words that ALSO exist in English dict.
+# These should ALWAYS transliterate to Devanagari. Never needs updating.
+HINGLISH_FORCE_TRANSLITERATE = {
+    "main", "is", "to", "ke", "ki", "ka", "ko", "se",
+    "hai", "hain", "ho", "tha", "thi", "the",
+    "hum", "tum", "aap", "us", "un", "in",
+    "ab", "tab", "jab", "par", "per", "or",
+    "ek", "do", "teen", "char", "paanch", "chhah", "saat", "aath", "nau", "das",
+    "din", "raat", "naam", "kaam", "baat", "ghar",
+    "log", "bhai", "yaar", "dost", "behen", "maa",
+    "aur", "bhi", "hi", "toh",
+    "kya", "kyun", "kyon", "kaise", "kab", "kahan", "kaun", "kitna", "kitne",
+    "kar", "karo", "karna", "karta", "karti", "karte", "karen",
+    "raha", "rahi", "rahe", "gaya", "gayi", "gaye",
+    "mera", "meri", "mere", "tera", "teri", "tere", "apna", "apni", "apne",
+    "yeh", "ye", "wo", "woh", "vah", "yah", "yahi", "wahi",
+    "sab", "sabhi", "kuch", "kuchh", "koi", "koyi",
+    "lekin", "magar", "phir", "fir",
+    "accha", "acha", "achha", "theek", "thik", "sahi", "galat",
+    "bahut", "bohot", "bohat", "zyada", "kam", "thoda", "thodi", "thode",
+    "chahiye", "chahta", "chahti", "chahte",
+    "sakta", "sakti", "sakte", "de", "dena", "lena", "le", "lo",
+    "ja", "jao", "jana", "aa", "aao", "aana",
+    "bata", "batao", "batana", "suno", "sunao", "dekho", "socho", "bolo",
+    "samajh", "samjha", "samjho",
+    "hoga", "hogi", "honge", "hua", "hui", "hue",
+    "matlab", "yaani", "waise", "wese", "waisa", "waisi",
+    "kaafi", "kafi", "bilkul", "zaroor", "shayad", "pakka",
+    "yahaan", "wahan", "idhar", "udhar",
+    "andar", "bahar", "upar", "neeche", "niche",
+    "saath", "bina", "liye", "vaaste",
+    "jaldi", "der", "abhi", "turant",
+    "naya", "nayi", "naye", "purana", "purani", "purane",
+    "bada", "badi", "bade", "chhota", "chhoti", "chhote",
+    "paisa", "paise", "rupaye",
+}
+
+
+def _is_english_word(word: str) -> bool:
+    """Dictionary + morphology based detection. True = keep as Latin (English)."""
+    if not word:
+        return True
+
+    # Numbers, percentages, ordinals, currency, times - always as-is.
+    if re.search(r"\d", word):
+        return True
+
+    # Strip surrounding punctuation, keep internal apostrophes.
+    stripped = word.strip(".,!?;:'\"()[]{}—–-")
+    if not stripped:
+        return True
+
+    key = stripped.lower()
+
+    # Common Hinglish words that look English - force transliterate.
+    if key in HINGLISH_FORCE_TRANSLITERATE:
+        return False
+
+    # Dictionary check (as-is, then without apostrophes).
+    if key in _ENGLISH_DICT:
+        return True
+    no_apos = re.sub(r"[^a-z]", "", key)
+    if no_apos and no_apos in _ENGLISH_DICT:
+        return True
+
+    # English morphology suffixes.
+    if len(no_apos) >= 4 and no_apos.endswith((
+        "tion", "sion", "ment", "ness", "ity", "ism", "ist",
+        "ive", "ous", "ful", "less", "able", "ible", "ical", "ally",
+        "ing", "ings", "ed", "ly",
+    )):
+        return True
+
+    # Short ALL-CAPS acronyms: AI, CEO, CTO, USA, KYC, GST, etc.
+    if 2 <= len(stripped) <= 5 and stripped.isupper() and stripped.isalpha():
+        return True
+
+    # camelCase / PascalCase brand names: YouTube, LinkedIn, iPhone.
+    if len(stripped) > 1 and any(c.isupper() for c in stripped[1:]) and stripped[0].isalpha():
+        return True
+
+    return False
+
+
 def to_devanagari(text: str) -> str:
+    """
+    Transliterate ONLY pure-Hinglish words to Devanagari for TTS accuracy.
+    English words, acronyms, brand names, numbers and percentages stay
+    in Latin script - Edge TTS hi-IN voice reads them naturally.
+    """
+    _load_english_dict()
+
     try:
-        return transliterate(text, sanscript.ITRANS, sanscript.DEVANAGARI)
+        parts: list[str] = []
+        for token in re.split(r"(\s+)", text):
+            if not token.strip():
+                parts.append(token)
+                continue
+
+            m = re.match(
+                r"^([^\w\u0900-\u097F]*)(.*?)([^\w\u0900-\u097F]*)$",
+                token,
+                re.UNICODE,
+            )
+            lead, core, trail = m.groups() if m else ("", token, "")
+
+            if not core:
+                parts.append(token)
+                continue
+
+            # Already Devanagari - keep.
+            if re.search(r"[\u0900-\u097F]", core):
+                parts.append(token)
+                continue
+
+            # Digits - keep.
+            if re.search(r"\d", core):
+                parts.append(token)
+                continue
+
+            # English word - keep.
+            if _is_english_word(core):
+                parts.append(token)
+                continue
+
+            # Pure Hinglish - transliterate.
+            try:
+                trans = transliterate(core, sanscript.ITRANS, sanscript.DEVANAGARI)
+                parts.append(f"{lead}{trans}{trail}")
+            except Exception:
+                parts.append(token)
+
+        return "".join(parts)
+
     except Exception as exc:
         print(f"[warn] Devanagari transliteration failed; using original text. {exc}")
         return text
