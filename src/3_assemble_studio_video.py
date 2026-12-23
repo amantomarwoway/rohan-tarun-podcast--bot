@@ -280,20 +280,25 @@ def build_speech_segment(segment: dict[str, Any], output_path: Path) -> None:
     )
 
     if use_lipsync:
+        # FIX: extract alpha BEFORE animated scale so alphaextract gets
+        # a clean RGBA input (no format negotiation conflict with eval=frame).
+        # Then animated-scale the gray alpha separately - gray format is
+        # natively supported by scale with eval=frame.
         filter_complex = (
             "[0:v]scale=1920:1080,setsar=1[bg];"
             f"[1:v]setpts=PTS-STARTPTS,fps={FPS},"
             f"scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
             "format=rgba,"
             f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            "format=rgba,"
             "tpad=stop_mode=clone:stop_duration=5,"
             f"trim=duration={duration:.6f},"
             "setpts=PTS-STARTPTS[lip];"
-            f"[2:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
-            "format=rgba,"
+            "[2:v]format=rgba,alphaextract[a_raw];"
+            f"[a_raw]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
             f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
-            "alphaextract[alpha];"
-            "[lip][alpha]alphamerge[active];"
+            "format=gray[alpha];"
+            "[lip][alpha]alphamerge,format=rgba[active];"
             f"[3:v]{inactive_filter}[inactive];"
             f"[bg][inactive]overlay=x={inactive_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
             f"[bg1][active]overlay=x={active_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[outv];"
