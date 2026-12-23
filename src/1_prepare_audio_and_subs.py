@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """
-Step 1: Parse DOCX files, transliterate Hinglish -> Devanagari for TTS,
-generate dual-voice Edge TTS audio, measure exact durations with ffprobe,
-and build a dynamic Hinglish .ass subtitle file.
+Step 1: Parse DOCX files, convert Hinglish/English to phonetic Devanagari for
+Kokoro-82M Hindi TTS, generate dual-voice local TTS audio, measure exact
+durations with ffprobe, and build a dynamic Hinglish .ass subtitle file.
 
-Podcast mode (dynamic):
-- 1 non-empty paragraph = 1 speaker turn.
-- Rohan aur Tarun ke paragraph counts mismatch ho sakte hain.
-- Common pairs alternating chalti hain (Rohan -> pause -> Tarun -> pause).
-- Jo extra turns bachte hain (kisi bhi speaker ke), wo SOLO turns ban jaate hain
-  (active speaker bolta hai, doosra listener mode me rehta hai).
-- Koi word drop ya alter nahi hota.
+Kokoro-82M (local, CPU, no API keys):
+- Rohan -> hm_omega  (speed 1.08)
+- Tarun -> hm_psi    (speed 0.93)
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -25,10 +20,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-import edge_tts
+import numpy as np
+import soundfile as sf
 from docx import Document
 from indic_transliteration import sanscript
 from indic_transliteration.sanscript import transliterate
+from kokoro import KPipeline
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
@@ -43,16 +40,18 @@ TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.docx"
 ROHAN_AVATAR = "input/rohan_avatar.png"
 TARUN_AVATAR = "input/tarun_avatar.png"
 
-VOICE = "hi-IN-MadhurNeural"
+# Kokoro Hindi male voices. Pitch is NOT a Kokoro parameter; only speed.
 VOICES = {
-    "Rohan": {"voice": VOICE, "rate": "+8%", "pitch": "+7Hz"},
-    "Tarun": {"voice": VOICE, "rate": "-7%", "pitch": "-9Hz"},
+    "Rohan": {"voice": "hm_omega", "speed": 1.08},
+    "Tarun": {"voice": "hm_psi", "speed": 0.93},
 }
 
 PAUSE_SECONDS = 0.5
 FPS = 25
 VIDEO_WIDTH = 1920
 VIDEO_HEIGHT = 1080
+
+_PIPELINE: KPipeline | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -77,218 +76,196 @@ def read_non_empty_paragraphs(docx_path: Path) -> list[str]:
 
 
 def parse_rohan_turns() -> list[str]:
-    """1 non-empty paragraph = 1 Rohan turn (question ya statement, dono chalega)."""
+    """1 non-empty paragraph = 1 Rohan turn."""
     return read_non_empty_paragraphs(ROHAN_DOCX)
 
 
 def parse_tarun_answers() -> list[str]:
-    """1 non-empty paragraph = 1 Tarun answer (multi-sentence chalega)."""
+    """1 non-empty paragraph = 1 Tarun answer."""
     return read_non_empty_paragraphs(TARUN_DOCX)
 
 
 # ---------------------------------------------------------------------------
-# Smart phonetic transliteration (dictionary + morphology based)
+# Kokoro text prep: convert Latin/Hinglish/English -> phonetic Devanagari
+# Kokoro Hindi voices expect Devanagari phonemes.
 # ---------------------------------------------------------------------------
 
-_ENGLISH_DICT: set[str] = set()
-_DICT_LOADED = False
-
-
-def _load_english_dict() -> None:
-    """Load system English dictionary (~100k words) once."""
-    global _ENGLISH_DICT, _DICT_LOADED
-    if _DICT_LOADED:
-        return
-    _DICT_LOADED = True
-
-    paths = [
-        "/usr/share/dict/words",
-        "/usr/share/dict/american-english",
-        "/usr/share/dict/british-english",
-    ]
-    for path in paths:
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    _ENGLISH_DICT = {line.strip().lower() for line in f if line.strip()}
-                print(f"[dict] Loaded {len(_ENGLISH_DICT)} English words from {path}", flush=True)
-                return
-            except Exception as exc:
-                print(f"[warn] Failed to read {path}: {exc}", flush=True)
-    print("[warn] No English dictionary found; using heuristics only", flush=True)
-
-
-# FIXED list: very common Hinglish words that ALSO exist in English dict.
-# These should ALWAYS transliterate to Devanagari. Never needs updating.
-HINGLISH_FORCE_TRANSLITERATE = {
-    "main", "is", "to", "ke", "ki", "ka", "ko", "se",
-    "hai", "hain", "ho", "tha", "thi", "the",
-    "hum", "tum", "aap", "us", "un", "in",
-    "ab", "tab", "jab", "par", "per", "or",
-    "ek", "do", "teen", "char", "paanch", "chhah", "saat", "aath", "nau", "das",
-    "din", "raat", "naam", "kaam", "baat", "ghar",
-    "log", "bhai", "yaar", "dost", "behen", "maa",
-    "aur", "bhi", "hi", "toh",
-    "kya", "kyun", "kyon", "kaise", "kab", "kahan", "kaun", "kitna", "kitne",
-    "kar", "karo", "karna", "karta", "karti", "karte", "karen",
-    "raha", "rahi", "rahe", "gaya", "gayi", "gaye",
-    "mera", "meri", "mere", "tera", "teri", "tere", "apna", "apni", "apne",
-    "yeh", "ye", "wo", "woh", "vah", "yah", "yahi", "wahi",
-    "sab", "sabhi", "kuch", "kuchh", "koi", "koyi",
-    "lekin", "magar", "phir", "fir",
-    "accha", "acha", "achha", "theek", "thik", "sahi", "galat",
-    "bahut", "bohot", "bohat", "zyada", "kam", "thoda", "thodi", "thode",
-    "chahiye", "chahta", "chahti", "chahte",
-    "sakta", "sakti", "sakte", "de", "dena", "lena", "le", "lo",
-    "ja", "jao", "jana", "aa", "aao", "aana",
-    "bata", "batao", "batana", "suno", "sunao", "dekho", "socho", "bolo",
-    "samajh", "samjha", "samjho",
-    "hoga", "hogi", "honge", "hua", "hui", "hue",
-    "matlab", "yaani", "waise", "wese", "waisa", "waisi",
-    "kaafi", "kafi", "bilkul", "zaroor", "shayad", "pakka",
-    "yahaan", "wahan", "idhar", "udhar",
-    "andar", "bahar", "upar", "neeche", "niche",
-    "saath", "bina", "liye", "vaaste",
-    "jaldi", "der", "abhi", "turant",
-    "naya", "nayi", "naye", "purana", "purani", "purane",
-    "bada", "badi", "bade", "chhota", "chhoti", "chhote",
-    "paisa", "paise", "rupaye",
-}
-
-
-def _is_english_word(word: str) -> bool:
-    """Dictionary + morphology based detection. True = keep as Latin (English)."""
-    if not word:
-        return True
-
-    # Numbers, percentages, ordinals, currency, times - always as-is.
-    if re.search(r"\d", word):
-        return True
-
-    # Strip surrounding punctuation, keep internal apostrophes.
-    stripped = word.strip(".,!?;:'\"()[]{}—–-")
-    if not stripped:
-        return True
-
-    key = stripped.lower()
-
-    # Common Hinglish words that look English - force transliterate.
-    if key in HINGLISH_FORCE_TRANSLITERATE:
-        return False
-
-    # Dictionary check (as-is, then without apostrophes).
-    if key in _ENGLISH_DICT:
-        return True
-    no_apos = re.sub(r"[^a-z]", "", key)
-    if no_apos and no_apos in _ENGLISH_DICT:
-        return True
-
-    # English morphology suffixes.
-    if len(no_apos) >= 4 and no_apos.endswith((
-        "tion", "sion", "ment", "ness", "ity", "ism", "ist",
-        "ive", "ous", "ful", "less", "able", "ible", "ical", "ally",
-        "ing", "ings", "ed", "ly",
-    )):
-        return True
-
-    # Short ALL-CAPS acronyms: AI, CEO, CTO, USA, KYC, GST, etc.
-    if 2 <= len(stripped) <= 5 and stripped.isupper() and stripped.isalpha():
-        return True
-
-    # camelCase / PascalCase brand names: YouTube, LinkedIn, iPhone.
-    if len(stripped) > 1 and any(c.isupper() for c in stripped[1:]) and stripped[0].isalpha():
-        return True
-
-    return False
+def _translit_core(core: str) -> str:
+    """Phonetic Devanagari for one word; acronyms spelled out letter-by-letter."""
+    if core.isupper() and core.isalpha() and 2 <= len(core) <= 5:
+        # AI -> "ए आई" (each letter transliterated separately)
+        letters = [
+            transliterate(ch, sanscript.ITRANS, sanscript.DEVANAGARI)
+            for ch in core
+        ]
+        return " ".join(letters)
+    return transliterate(core, sanscript.ITRANS, sanscript.DEVANAGARI)
 
 
 def to_devanagari(text: str) -> str:
     """
-    Transliterate ONLY pure-Hinglish words to Devanagari for TTS accuracy.
-    English words, acronyms, brand names, numbers and percentages stay
-    in Latin script - Edge TTS hi-IN voice reads them naturally.
+    Convert every Latin/Hinglish/English token to phonetic Devanagari so
+    Kokoro's Hindi voices pronounce them with an Indian accent.
+    - Digits are kept (Kokoro handles them).
+    - '%' -> 'प्रतिशत', '&' -> 'और', '₹' -> 'रुपये'.
+    - Acronyms (AI, CEO, GST...) are spelled out letter-by-letter.
     """
-    _load_english_dict()
+    text = text.replace("%", " प्रतिशत ")
+    text = text.replace("&", " और ")
+    text = text.replace("₹", " रुपये ")
+    text = text.replace("।", ".")
 
-    try:
-        parts: list[str] = []
-        for token in re.split(r"(\s+)", text):
-            if not token.strip():
-                parts.append(token)
-                continue
+    parts: list[str] = []
+    for token in re.split(r"(\s+)", text):
+        if not token.strip():
+            parts.append(token)
+            continue
 
-            m = re.match(
-                r"^([^\w\u0900-\u097F]*)(.*?)([^\w\u0900-\u097F]*)$",
-                token,
-                re.UNICODE,
-            )
-            lead, core, trail = m.groups() if m else ("", token, "")
+        m = re.match(
+            r"^([^\w\u0900-\u097F]*)(.*?)([^\w\u0900-\u097F]*)$",
+            token,
+            re.UNICODE,
+        )
+        lead, core, trail = m.groups() if m else ("", token, "")
 
-            if not core:
-                parts.append(token)
-                continue
+        if not core:
+            parts.append(token)
+            continue
 
-            # Already Devanagari - keep.
-            if re.search(r"[\u0900-\u097F]", core):
-                parts.append(token)
-                continue
+        # Already Devanagari or digits - keep as-is.
+        if re.search(r"[\u0900-\u097F]", core) or re.search(r"\d", core):
+            parts.append(token)
+            continue
 
-            # Digits - keep.
-            if re.search(r"\d", core):
-                parts.append(token)
-                continue
-
-            # English word - keep.
-            if _is_english_word(core):
-                parts.append(token)
-                continue
-
-            # Pure Hinglish - transliterate.
-            try:
-                trans = transliterate(core, sanscript.ITRANS, sanscript.DEVANAGARI)
-                parts.append(f"{lead}{trans}{trail}")
-            except Exception:
-                parts.append(token)
-
-        return "".join(parts)
-
-    except Exception as exc:
-        print(f"[warn] Devanagari transliteration failed; using original text. {exc}")
-        return text
-
-
-# ---------------------------------------------------------------------------
-# TTS + ffprobe + WAV conversion
-# ---------------------------------------------------------------------------
-
-async def _edge_tts_save(text: str, voice: str, rate: str, pitch: str, output_path: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    await communicate.save(str(output_path))
-
-
-def synthesize_tts(text: str, voice: str, rate: str, pitch: str, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    last_error: Exception | None = None
-    for attempt in range(1, 4):
         try:
-            if output_path.exists():
-                output_path.unlink()
+            trans = _translit_core(core)
+            parts.append(f"{lead}{trans}{trail}")
+        except Exception:
+            parts.append(token)
 
-            asyncio.run(_edge_tts_save(text, voice, rate, pitch, output_path))
+    return "".join(parts)
 
-            if output_path.exists() and output_path.stat().st_size > 100:
+
+# ---------------------------------------------------------------------------
+# Kokoro TTS + ffprobe + WAV conversion
+# ---------------------------------------------------------------------------
+
+def _get_pipeline() -> KPipeline:
+    global _PIPELINE
+    if _PIPELINE is not None:
+        return _PIPELINE
+
+    print("[kokoro] Loading KPipeline (Hindi, CPU)...", flush=True)
+    try:
+        _PIPELINE = KPipeline(
+            lang_code="h",
+            repo_id="hexgrad/Kokoro-82M",
+            device="cpu",
+        )
+    except TypeError:
+        # Older kokoro builds may not accept device kwarg.
+        _PIPELINE = KPipeline(
+            lang_code="h",
+            repo_id="hexgrad/Kokoro-82M",
+        )
+    print("[kokoro] Pipeline loaded.", flush=True)
+    return _PIPELINE
+
+
+def _to_numpy(audio: Any) -> np.ndarray:
+    if hasattr(audio, "detach"):
+        audio = audio.detach().cpu().numpy()
+    return np.asarray(audio, dtype=np.float32).reshape(-1)
+
+
+def _run_ffmpeg(command: list[str], label: str) -> None:
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg failed ({label})\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+
+
+def _wav_to_mp3_and_16k(src_wav: Path, mp3_path: Path, wav16_path: Path) -> None:
+    _run_ffmpeg(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_wav),
+            "-ar", "44100", "-ac", "2",
+            "-c:a", "libmp3lame", "-b:a", "192k",
+            str(mp3_path),
+        ],
+        label="kokoro_to_mp3",
+    )
+    _run_ffmpeg(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_wav),
+            "-ar", "16000", "-ac", "1",
+            "-c:a", "pcm_s16le",
+            str(wav16_path),
+        ],
+        label="kokoro_to_wav16k",
+    )
+
+
+def synthesize_tts(
+    text: str,
+    voice: str,
+    speed: float,
+    mp3_path: Path,
+    wav_path: Path,
+) -> None:
+    mp3_path.parent.mkdir(parents=True, exist_ok=True)
+    last_error: Exception | None = None
+
+    for attempt in range(1, 3):
+        tmp_wav = mp3_path.with_suffix(".kokoro.tmp.wav")
+        try:
+            for p in (tmp_wav, mp3_path, wav_path):
+                if p.exists():
+                    p.unlink()
+
+            print(
+                f"[kokoro] voice={voice} speed={speed} chars={len(text)} "
+                f"attempt={attempt}",
+                flush=True,
+            )
+
+            pipeline = _get_pipeline()
+            chunks: list[np.ndarray] = []
+            for _, _, audio in pipeline(text, voice=voice, speed=speed):
+                arr = _to_numpy(audio)
+                if arr.size:
+                    chunks.append(arr)
+
+            if not chunks:
+                raise RuntimeError("Kokoro returned no audio chunks.")
+
+            full_audio = np.concatenate(chunks).astype(np.float32)
+            sf.write(str(tmp_wav), full_audio, 24000)
+
+            _wav_to_mp3_and_16k(tmp_wav, mp3_path, wav_path)
+
+            if (
+                mp3_path.exists() and mp3_path.stat().st_size > 100
+                and wav_path.exists()
+            ):
+                tmp_wav.unlink(missing_ok=True)
                 return
 
-            raise RuntimeError("Edge TTS produced no usable audio file.")
+            raise RuntimeError("Kokoro produced no usable output files.")
 
         except Exception as exc:
             last_error = exc
-            print(f"[warn] TTS attempt {attempt} failed: {exc}")
-            if attempt < 3:
-                time.sleep(2 * attempt)
+            print(f"[warn] Kokoro attempt {attempt} failed: {exc}", flush=True)
+            if tmp_wav.exists():
+                tmp_wav.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(2)
 
-    raise RuntimeError(f"TTS failed after 3 attempts: {last_error}")
+    raise RuntimeError(f"Kokoro TTS failed after 2 attempts: {last_error}")
 
 
 def probe_duration(media_path: Path) -> float:
@@ -348,20 +325,25 @@ def make_speech_segment(
 
     tts_text = to_devanagari(text)
 
-    print(f"[tts] {speaker} {role} turn {turn_id} ({voice_config['rate']}, {voice_config['pitch']})")
-    print(f"      text: {text[:100]}{'...' if len(text) > 100 else ''}")
+    print(
+        f"[tts] {speaker} {role} turn {turn_id} "
+        f"(voice={voice_config['voice']}, speed={voice_config['speed']})",
+        flush=True,
+    )
+    print(
+        f"      text: {text[:100]}{'...' if len(text) > 100 else ''}",
+        flush=True,
+    )
 
     synthesize_tts(
         text=tts_text,
         voice=voice_config["voice"],
-        rate=voice_config["rate"],
-        pitch=voice_config["pitch"],
-        output_path=mp3_path,
+        speed=voice_config["speed"],
+        mp3_path=mp3_path,
+        wav_path=wav_path,
     )
 
     duration = probe_duration(mp3_path)
-    convert_to_wav(mp3_path, wav_path)
-
     end = start + duration
 
     return {
@@ -403,13 +385,6 @@ def build_timeline(
     questions: list[str],
     answers: list[str],
 ) -> tuple[list[dict[str, Any]], float]:
-    """
-    Dynamic timeline:
-      1. Common pairs: Rohan -> pause -> Tarun -> pause
-      2. Extra Rohan turns: solo Rohan (Tarun listening)
-      3. Extra Tarun turns: solo Tarun (Rohan listening)
-      4. Trailing pause strip kar diya jaata hai
-    """
     segments: list[dict[str, Any]] = []
     cursor = 0.0
 
@@ -439,26 +414,22 @@ def build_timeline(
 
     pair_count = min(len(questions), len(answers))
 
-    # 1. Common pairs
     for turn_id in range(1, pair_count + 1):
         add_speech("Rohan", "question", questions[turn_id - 1], turn_id)
         add_pause(turn_id)
         add_speech("Tarun", "answer", answers[turn_id - 1], turn_id)
         add_pause(turn_id)
 
-    # 2. Extra Rohan turns (solo)
     for i, q in enumerate(questions[pair_count:]):
         turn_id = pair_count + i + 1
         add_speech("Rohan", "question", q, turn_id)
         add_pause(turn_id)
 
-    # 3. Extra Tarun turns (solo)
     for i, a in enumerate(answers[pair_count:]):
         turn_id = pair_count + i + 1
         add_speech("Tarun", "answer", a, turn_id)
         add_pause(turn_id)
 
-    # 4. Trailing pause remove
     if segments and segments[-1]["type"] == "pause":
         segments.pop()
         cursor = segments[-1]["end"]
@@ -467,7 +438,7 @@ def build_timeline(
 
 
 # ---------------------------------------------------------------------------
-# ASS captions
+# ASS captions (original Hinglish text preserved)
 # ---------------------------------------------------------------------------
 
 def chunk_words(text: str, max_words: int = 5) -> list[str]:
@@ -562,19 +533,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def main() -> None:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("[1/3] Parsing Rohan turns...")
+    print("[1/3] Parsing Rohan turns...", flush=True)
     questions = parse_rohan_turns()
-    print(f"      Rohan: {len(questions)} turn(s).")
+    print(f"      Rohan: {len(questions)} turn(s).", flush=True)
 
-    print("[1/3] Parsing Tarun answers...")
+    print("[1/3] Parsing Tarun answers...", flush=True)
     answers = parse_tarun_answers()
-    print(f"      Tarun: {len(answers)} answer(s).")
+    print(f"      Tarun: {len(answers)} answer(s).", flush=True)
 
     if len(questions) != len(answers):
         print(
             f"[warn] Turn count mismatch: Rohan={len(questions)}, Tarun={len(answers)}. "
             f"Common {min(len(questions), len(answers))} pairs alternating chalenge, "
-            f"extra turns SOLO ke roop me add honge (koi word drop nahi hoga)."
+            f"extra turns SOLO ke roop me add honge (koi word drop nahi hoga).",
+            flush=True,
         )
 
     segments, total_duration = build_timeline(questions, answers)
@@ -593,19 +565,21 @@ def main() -> None:
             "solo_rohan": max(0, len(questions) - len(answers)),
             "solo_tarun": max(0, len(answers) - len(questions)),
         },
+        "tts_engine": "kokoro-82m",
+        "voices": {k: v["voice"] for k, v in VOICES.items()},
     }
 
     TIMELINE_PATH.write_text(json.dumps(timeline, indent=2, ensure_ascii=False), encoding="utf-8")
     write_ass_captions(segments)
 
-    print(f"[done] Wrote {TIMELINE_PATH}")
-    print(f"[done] Wrote {CAPTIONS_PATH}")
-    print(f"[done] Total timeline duration: {total_duration:.3f}s")
+    print(f"[done] Wrote {TIMELINE_PATH}", flush=True)
+    print(f"[done] Wrote {CAPTIONS_PATH}", flush=True)
+    print(f"[done] Total timeline duration: {total_duration:.3f}s", flush=True)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"[fatal] {exc}", file=sys.stderr)
+        print(f"[fatal] {exc}", file=sys.stderr, flush=True)
         raise
