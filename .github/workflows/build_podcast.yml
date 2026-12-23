@@ -22,10 +22,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.10
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: pip
 
       - name: Install system dependencies
@@ -74,6 +74,12 @@ jobs:
             ~/.cache/kokoro
           key: kokoro-82m-v1
 
+      - name: Cache rembg u2net model
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net
+          key: rembg-u2net-v1
+
       - name: Cache lipsync clips (avoid re-running 45-min Step 2 on re-runs)
         uses: actions/cache@v4
         with:
@@ -114,7 +120,10 @@ jobs:
             "s/torch.load(args.checkpoint_path)/torch.load(args.checkpoint_path, map_location='cpu')/g" \
             Wav2Lip/inference.py
 
-      - name: Step 1 - Prepare audio, timeline, and Hinglish captions
+      - name: Step 0 - Remove background from avatars (rembg)
+        run: python src/0_remove_background.py
+
+      - name: Step 1 - Prepare audio, timeline, and captions
         run: python src/1_prepare_audio_and_subs.py
 
       - name: Step 2 - Generate active-speaker lip-sync clips
