@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
 Step 3: Composite transparent-PNG characters onto studio_bg.jpg,
-apply FORWARD (center-anchored, bottom-fixed) zoom on the active speaker,
 dim the inactive speaker, concat all segments, burn .ass captions,
 and validate the final MP4.
 
-Avatars come from temp/processed_avatars/ (background-removed by Step 0).
+FFmpeg crash fix (CVE-2026-66036 hardened builds):
+- Dynamic per-frame scaling (scale=...:eval=frame) is DISABLED: modern FFmpeg
+  rejects frames whose size changes between filters without a graph
+  reinitialization ("Invalid argument").
+- Every stage keeps a CONSTANT frame size.
+- The alpha mask chain is explicitly fps-aligned and trimmed to the exact
+  segment duration so alphamerge receives identical sizes and frame counts.
+
+Zoom is currently constant (ZOOM_START=ZOOM_END=1.0).
 """
 
 from __future__ import annotations
@@ -17,6 +24,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
@@ -35,7 +44,6 @@ FINAL_OUTPUT_PATH = OUTPUT_DIR / "final_podcast.mp4"
 
 STUDIO_BG = INPUT_DIR / "studio_bg.jpg"
 
-# Use background-removed PNGs produced by Step 0.
 PROCESSED_AVATAR_DIR = TEMP_DIR / "processed_avatars"
 ROHAN_AVATAR = PROCESSED_AVATAR_DIR / "rohan_avatar.png"
 TARUN_AVATAR = PROCESSED_AVATAR_DIR / "tarun_avatar.png"
@@ -44,22 +52,19 @@ FPS = 25
 WIDTH = 1920
 HEIGHT = 1080
 
-# Character layout (transparent PNGs, scaled to CHAR_HEIGHT tall)
 CHAR_HEIGHT = 850
 ROHAN_CENTER_X = 480
 TARUN_CENTER_X = 1440
 BOTTOM_MARGIN = 30
 
-# Forward zoom (active speaker)
+# Forward zoom disabled: dynamic scale breaks on hardened FFmpeg.
 ZOOM_START = 1.0
-ZOOM_END = 1.06
+ZOOM_END = 1.0
 ZOOM_DURATION = 1.5
 
-# Brightness dimming (RGB only; alpha preserved)
 DIM_ACTIVE_INACTIVE = 0.65
 DIM_PAUSE_BOTH = 0.80
 
-# Per-command timeouts (seconds)
 SEGMENT_TIMEOUT = 600
 CONCAT_TIMEOUT = 1800
 FINAL_BURN_TIMEOUT = 5400
@@ -197,18 +202,55 @@ def probe_video_frames(path: Path) -> int:
         return 0
 
 
+def probe_video_size(path: Path) -> tuple[int, int]:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0:s=x",
+                str(path),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        w, h = result.stdout.strip().split("x")
+        return int(w), int(h)
+    except Exception:
+        return 0, 0
+
+
+def avatar_box(png_path: Path) -> tuple[int, int]:
+    """Constant target box (W, H) for an avatar, preserving aspect ratio."""
+    w, h = Image.open(png_path).size
+    H = CHAR_HEIGHT if CHAR_HEIGHT % 2 == 0 else CHAR_HEIGHT + 1
+    W = round(H * w / h)
+    if W % 2:
+        W += 1
+    return W, H
+
+
+def scale_pad(w: int, h: int) -> str:
+    return (
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pause segment
 # ---------------------------------------------------------------------------
 
 def build_pause_segment(output_path: Path, duration: float) -> None:
     dim = DIM_PAUSE_BOTH
+    rw, rh = avatar_box(ROHAN_AVATAR)
+    tw, th = avatar_box(TARUN_AVATAR)
 
     filter_complex = (
         "[0:v]scale=1920:1080,setsar=1[bg];"
-        f"[1:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,format=rgba,"
+        f"[1:v]fps={FPS},{scale_pad(rw, rh)},format=rgba,"
         f"colorchannelmixer=rr={dim}:gg={dim}:bb={dim}:aa=1[rohan];"
-        f"[2:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,format=rgba,"
+        f"[2:v]fps={FPS},{scale_pad(tw, th)},format=rgba,"
         f"colorchannelmixer=rr={dim}:gg={dim}:bb={dim}:aa=1[tarun];"
         f"[bg][rohan]overlay=x={ROHAN_CENTER_X}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
         f"[bg1][tarun]overlay=x={TARUN_CENTER_X}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[outv];"
@@ -269,35 +311,36 @@ def build_speech_segment(segment: dict[str, Any], output_path: Path) -> None:
         log(f"[warn] Lip-sync clip invalid or missing for segment {index} "
             f"(frames={lip_frames}); using static avatar fallback.")
 
-    zoom_range = ZOOM_END - ZOOM_START
-    zoom_w = f"iw*(1+{zoom_range}*min(t/{ZOOM_DURATION},1))"
-    zoom_h = f"ih*(1+{zoom_range}*min(t/{ZOOM_DURATION},1))"
+    aw, ah = avatar_box(active_avatar)
+    iw, ih = avatar_box(inactive_avatar)
+
+    if use_lipsync:
+        lw, lh = probe_video_size(lip_path)
+        if lw and lh:
+            a1 = lw / lh
+            a2 = aw / ah
+            if abs(a1 - a2) / a2 > 0.02:
+                log(f"[warn] segment {index}: lip-sync aspect {lw}x{lh} differs "
+                    f"from avatar {aw}x{ah}; alpha mask alignment may be imperfect.")
 
     inactive_filter = (
-        f"scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
-        "format=rgba,"
-        f"colorchannelmixer=rr={DIM_ACTIVE_INACTIVE}:gg={DIM_ACTIVE_INACTIVE}:bb={DIM_ACTIVE_INACTIVE}:aa=1"
+        f"fps={FPS},{scale_pad(iw, ih)},format=rgba,"
+        f"colorchannelmixer=rr={DIM_ACTIVE_INACTIVE}:"
+        f"gg={DIM_ACTIVE_INACTIVE}:bb={DIM_ACTIVE_INACTIVE}:aa=1"
     )
 
     if use_lipsync:
-        # FIX: extract alpha BEFORE animated scale so alphaextract gets
-        # a clean RGBA input (no format negotiation conflict with eval=frame).
-        # Then animated-scale the gray alpha separately - gray format is
-        # natively supported by scale with eval=frame.
         filter_complex = (
             "[0:v]scale=1920:1080,setsar=1[bg];"
-            f"[1:v]setpts=PTS-STARTPTS,fps={FPS},"
-            f"scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
-            "format=rgba,"
-            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            f"[1:v]setpts=PTS-STARTPTS,fps={FPS},{scale_pad(aw, ah)},"
             "format=rgba,"
             "tpad=stop_mode=clone:stop_duration=5,"
             f"trim=duration={duration:.6f},"
             "setpts=PTS-STARTPTS[lip];"
             "[2:v]format=rgba,alphaextract[a_raw];"
-            f"[a_raw]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
-            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
-            "format=gray[alpha];"
+            f"[a_raw]fps={FPS},{scale_pad(aw, ah)},format=gray,"
+            f"trim=duration={duration:.6f},"
+            "setpts=PTS-STARTPTS[alpha];"
             "[lip][alpha]alphamerge,format=rgba[active];"
             f"[3:v]{inactive_filter}[inactive];"
             f"[bg][inactive]overlay=x={inactive_center_x}-w/2:y=H-h-{BOTTOM_MARGIN}:shortest=1[bg1];"
@@ -329,9 +372,7 @@ def build_speech_segment(segment: dict[str, Any], output_path: Path) -> None:
     else:
         filter_complex = (
             "[0:v]scale=1920:1080,setsar=1[bg];"
-            f"[1:v]scale=-1:{CHAR_HEIGHT}:flags=lanczos,"
-            "format=rgba,"
-            f"scale='{zoom_w}':'{zoom_h}':eval=frame,"
+            f"[1:v]fps={FPS},{scale_pad(aw, ah)},format=rgba,"
             f"tpad=stop_mode=clone:stop_duration={duration + 2:.3f},"
             f"trim=duration={duration:.6f},"
             "setpts=PTS-STARTPTS[active];"
