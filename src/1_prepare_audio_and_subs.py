@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-Step 1: Parse DOCX files, convert Hinglish/English to phonetic Devanagari for
-Kokoro-82M Hindi TTS, generate dual-voice local TTS audio, measure exact
-durations with ffprobe, and build a dynamic Hinglish .ass subtitle file.
+Step 1: Parse PDF (or DOCX) speech files, convert Hinglish/English to phonetic
+Devanagari for Kokoro-82M Hindi TTS, generate dual-voice local TTS audio,
+measure exact durations with ffprobe, and build a dynamic Hinglish .ass
+subtitle file.
 
 Kokoro-82M (local, CPU, no API keys):
 - Rohan -> hm_omega  (speed 1.08)
 - Tarun -> hm_psi    (speed 0.93)
+
+Supported speech input formats: .pdf (primary), .docx (fallback).
 """
 
 from __future__ import annotations
@@ -34,8 +37,8 @@ AUDIO_DIR = TEMP_DIR / "audio"
 TIMELINE_PATH = TEMP_DIR / "timeline.json"
 CAPTIONS_PATH = TEMP_DIR / "captions.ass"
 
-ROHAN_DOCX = INPUT_DIR / "Rohan_Full_Speech.docx"
-TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.docx"
+ROHAN_DOCX = INPUT_DIR / "Rohan_Full_Speech.pdf"
+TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.pdf"
 
 ROHAN_AVATAR = "input/rohan_avatar.png"
 TARUN_AVATAR = "input/tarun_avatar.png"
@@ -55,22 +58,81 @@ _PIPELINE: KPipeline | None = None
 
 
 # ---------------------------------------------------------------------------
-# DOCX parsing
+# Speech file parsing (PDF + DOCX)
 # ---------------------------------------------------------------------------
 
-def read_non_empty_paragraphs(docx_path: Path) -> list[str]:
-    if not docx_path.exists():
-        raise FileNotFoundError(f"Input file not found: {docx_path}")
-
-    document = Document(str(docx_path))
-    paragraphs = [
+def _read_docx_paragraphs(path: Path) -> list[str]:
+    document = Document(str(path))
+    return [
         p.text.strip()
         for p in document.paragraphs
         if p.text and p.text.strip()
     ]
 
+
+def _read_pdf_paragraphs(path: Path) -> list[str]:
+    """
+    Extract paragraphs from a PDF speech file.
+
+    Strategy:
+      1. Extract text from all pages.
+      2. If the PDF has blank lines between paragraphs (\\n\\n) -> split on that.
+      3. Otherwise -> treat each non-empty line as a paragraph.
+      4. Join wrapped lines inside each paragraph with single spaces.
+
+    Note: For best results, keep one speaker turn per paragraph in your source
+    document (with Enter between turns) and export to PDF without extra blank
+    lines/pages.
+    """
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise RuntimeError(
+            "pdfplumber is required for PDF input. "
+            "Add 'pdfplumber==0.11.4' to requirements.txt."
+        ) from exc
+
+    pages_text: list[str] = []
+    with pdfplumber.open(str(path)) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            if text.strip():
+                pages_text.append(text)
+
+    full_text = "\n".join(pages_text)
+
+    # Try blank-line separated blocks first (typical when exported from Word).
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", full_text) if b.strip()]
+
+    if len(blocks) > 1:
+        paragraphs = blocks
+    else:
+        # No blank lines - one paragraph per non-empty line.
+        paragraphs = [line.strip() for line in full_text.split("\n") if line.strip()]
+
+    # Collapse internal wrapped-line newlines within each paragraph.
+    paragraphs = [" ".join(p.split()) for p in paragraphs]
+    return paragraphs
+
+
+def read_non_empty_paragraphs(file_path: Path) -> list[str]:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Input file not found: {file_path}")
+
+    suffix = file_path.suffix.lower()
+
+    if suffix == ".pdf":
+        paragraphs = _read_pdf_paragraphs(file_path)
+    elif suffix == ".docx":
+        paragraphs = _read_docx_paragraphs(file_path)
+    else:
+        raise ValueError(
+            f"Unsupported file format: {suffix}. "
+            "Use .pdf or .docx for speech input files."
+        )
+
     if not paragraphs:
-        raise ValueError(f"No text found in {docx_path}")
+        raise ValueError(f"No text found in {file_path}")
 
     return paragraphs
 
