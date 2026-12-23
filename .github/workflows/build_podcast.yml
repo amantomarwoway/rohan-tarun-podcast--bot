@@ -13,6 +13,8 @@ jobs:
   build-podcast:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Checkout repository
@@ -61,6 +63,14 @@ jobs:
             Wav2Lip/checkpoints/wav2lip_gan.pth
             Wav2Lip/face_detection/detection/sfd/s3fd.pth
           key: wav2lip-gan-s3fd-v1
+
+      - name: Cache lipsync clips (avoid re-running 45-min Step 2 on re-runs)
+        uses: actions/cache@v4
+        with:
+          path: temp/lipsync
+          key: lipsync-${{ hashFiles('input/**', 'src/2_generate_lipsync.py') }}-v1
+          restore-keys: |
+            lipsync-
 
       - name: Download Wav2Lip weights and patch for modern CPU stack
         run: |
