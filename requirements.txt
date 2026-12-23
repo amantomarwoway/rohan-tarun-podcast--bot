@@ -1,6 +1,7 @@
 # Text / DOCX / PDF / TTS / graphics
 python-docx==1.1.2
 pymupdf>=1.24.0
+pytesseract>=0.3.10
 kokoro>=0.9.4
 misaki>=0.9.4
 Pillow==10.4.0
