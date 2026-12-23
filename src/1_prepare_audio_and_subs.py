@@ -30,8 +30,8 @@ AUDIO_DIR = TEMP_DIR / "audio"
 TIMELINE_PATH = TEMP_DIR / "timeline.json"
 CAPTIONS_PATH = TEMP_DIR / "captions.ass"
 
-ROHAN_DOCX = INPUT_DIR / "rohan_full_speech.docx"
-TARUN_DOCX = INPUT_DIR / "tarun_full_speech.docx"
+ROHAN_DOCX = INPUT_DIR / "Rohan_Full_Speech.docx"
+TARUN_DOCX = INPUT_DIR / "Tarun_Full_Speech.docx"
 
 ROHAN_AVATAR = "input/rohan_avatar.png"
 TARUN_AVATAR = "input/tarun_avatar.png"
