@@ -4,6 +4,9 @@ on:
   push:
     paths:
       - "input/**"
+      - "src/**"
+      - "requirements.txt"
+      - ".github/workflows/build_podcast.yml"
   workflow_dispatch:
 
 permissions:
@@ -13,6 +16,7 @@ jobs:
   build-podcast:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+
     env:
       PYTHONUNBUFFERED: "1"
 
@@ -37,12 +41,11 @@ jobs:
             wget \
             git \
             libsndfile1 \
-            wamerican \
             espeak-ng \
             tesseract-ocr \
             tesseract-ocr-hin \
             poppler-utils
-          
+
       - name: Install CPU-only PyTorch
         run: |
           python -m pip install --upgrade pip
@@ -54,22 +57,28 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Validate required input files
+        run: |
+          test -s input/studio_bg.jpg
+          test -s input/rohan_tarun_podcast.txt
+          test -d input/assets
+          echo "Studio image, UTF-8 dialogue text and assets directory found."
+
       - name: Clone Wav2Lip
         run: |
-          if [ ! -d Wav2Lip/.git ]; then
-            rm -rf Wav2Lip
-            git clone --depth 1 https://github.com/Rudrabha/Wav2Lip.git Wav2Lip
-          fi
+          git clone --depth 1 \
+            https://github.com/Rudrabha/Wav2Lip.git \
+            Wav2Lip
 
-      - name: Cache Wav2Lip weights
+      - name: Cache Wav2Lip model weights
         uses: actions/cache@v4
         with:
           path: |
             Wav2Lip/checkpoints/wav2lip_gan.pth
             Wav2Lip/face_detection/detection/sfd/s3fd.pth
-          key: wav2lip-gan-s3fd-v1
+          key: wav2lip-gan-sfd-v1
 
-      - name: Cache Kokoro-82M model weights
+      - name: Cache Kokoro model weights
         uses: actions/cache@v4
         with:
           path: |
@@ -77,21 +86,7 @@ jobs:
             ~/.cache/kokoro
           key: kokoro-82m-v1
 
-      - name: Cache rembg u2net model
-        uses: actions/cache@v4
-        with:
-          path: ~/.u2net
-          key: rembg-u2net-v1
-
-      - name: Cache lipsync clips (avoid re-running 45-min Step 2 on re-runs)
-        uses: actions/cache@v4
-        with:
-          path: temp/lipsync
-          key: lipsync-${{ hashFiles('input/**', 'requirements.txt', 'src/1_prepare_audio_and_subs.py', 'src/2_generate_lipsync.py') }}-v3
-          restore-keys: |
-            lipsync-
-
-      - name: Download Wav2Lip weights and patch for modern CPU stack
+      - name: Download Wav2Lip weights and apply compatibility patches
         run: |
           mkdir -p Wav2Lip/checkpoints
           mkdir -p Wav2Lip/face_detection/detection/sfd
@@ -108,33 +103,27 @@ jobs:
               https://github.com/justinjohn0306/Wav2Lip/releases/download/models/s3fd.pth
           fi
 
-          # Modern librosa uses keyword-only arguments for filters.mel.
           sed -i \
             's/librosa.filters.mel(hp.sample_rate, hp.n_fft,/librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft,/' \
             Wav2Lip/audio.py
 
-          # NumPy 1.24+ removed np.float / np.int / np.object aliases.
-          sed -i -E \
-            's/\bnp\.float\b/float/g; s/\bnp\.int\b/int/g; s/\bnp\.object\b/object/g' \
-            $(find Wav2Lip -name '*.py')
+          find Wav2Lip -name '*.py' -print0 | \
+            xargs -0 sed -i -E \
+            's/\bnp\.float\b/float/g; s/\bnp\.int\b/int/g; s/\bnp\.object\b/object/g'
 
-          # Force checkpoint loading on CPU.
           sed -i \
             "s/torch.load(args.checkpoint_path)/torch.load(args.checkpoint_path, map_location='cpu')/g" \
             Wav2Lip/inference.py
 
-      - name: Step 0 - Remove background from avatars (rembg)
-        run: python src/0_remove_background.py
-
-      - name: Step 1 - Prepare audio, timeline, and captions
+      - name: Step 1 - Prepare dialogue audio and timeline
         run: python src/1_prepare_audio_and_subs.py
 
-      - name: Step 2 - Generate active-speaker lip-sync clips
+      - name: Step 2 - Generate fresh speaker lip-sync
         env:
           WAV2LIP_DIR: ${{ github.workspace }}/Wav2Lip
         run: python src/2_generate_lipsync.py
 
-      - name: Step 3 - Assemble studio video and burn captions
+      - name: Step 3 - Assemble studio video
         run: python src/3_assemble_studio_video.py
 
       - name: Verify final output
@@ -146,14 +135,14 @@ jobs:
             -of default=noprint_wrappers=1 \
             output/final_podcast.mp4
 
-      - name: Upload final video as artifact
+      - name: Upload final video
         uses: actions/upload-artifact@v4
         with:
           name: final-podcast
           path: output/final_podcast.mp4
           retention-days: 30
 
-      - name: Commit final output only if under GitHub's 100 MB file limit
+      - name: Commit final output if below GitHub file limit
         run: |
           FILE=output/final_podcast.mp4
           SIZE=$(stat -c%s "$FILE")
@@ -172,6 +161,6 @@ jobs:
               echo "No output change to commit."
             fi
           else
-            echo "Output is >= 100 MB; skipping commit."
-            echo "Download it from the workflow artifact instead."
+            echo "Output is >= 100 MB; skipping repository commit."
+            echo "Download it from the workflow artifact."
           fi
