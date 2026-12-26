@@ -1,20 +1,20 @@
-# Text / DOCX / PDF / TTS / graphics
-python-docx==1.1.2
+# PDF extraction and OCR
 pymupdf>=1.24.0
 pytesseract>=0.3.10
+
+# Hindi text-to-speech
 kokoro>=0.9.4
 misaki>=0.9.4
-Pillow==10.4.0
 
-# Background removal (Step 0)
-rembg[cpu]>=2.0.30,<2.1.0
-onnxruntime>=1.17.0
-
-# Wav2Lip CPU inference dependencies.
-# torch and torchvision are installed separately in the workflow as CPU wheels.
+# Audio processing
 numpy==1.26.4
-opencv-python-headless==4.10.0.84
-librosa==0.10.2.post1
 soundfile==0.12.1
+librosa==0.10.2.post1
 numba==0.60.0
+
+# Image processing
+Pillow==10.4.0
+opencv-python-headless==4.10.0.84
+
+# Utilities
 tqdm==4.66.4
